@@ -1,13 +1,15 @@
 /* src/backend.c - Backend abstraction layer */
 #include "backend.h"
 #include "hyprland.h"
+#include "log.h"
 #include "wlr_backend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define LOG(fmt, ...) fprintf(stderr, "[Backend] " fmt "\n", ##__VA_ARGS__)
+#define LOG(fmt, ...) SNAPPY_LOG("Backend", fmt, ##__VA_ARGS__)
+#define VLOG(fmt, ...) SNAPPY_VLOG("Backend", fmt, ##__VA_ARGS__)
 
 /* Backend implementations */
 static Backend backends[] = {{.type = BACKEND_HYPRLAND,
@@ -38,7 +40,7 @@ static BackendType detect_backend(void) {
              hyprland_sig);
 
     if (access(path, F_OK) == 0) {
-      LOG("Detected Hyprland backend");
+      VLOG("Detected Hyprland backend");
       return BACKEND_HYPRLAND;
     }
   }
@@ -49,7 +51,7 @@ static BackendType detect_backend(void) {
 
   if ((wayland_display && wayland_display[0] != '\0') ||
       (xdg_session_type && strcmp(xdg_session_type, "wayland") == 0)) {
-    LOG("Detected Wayland environment, using wlr backend");
+    VLOG("Detected Wayland environment, using wlr backend");
     return BACKEND_WLR;
   }
 

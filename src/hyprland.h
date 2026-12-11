@@ -4,6 +4,10 @@
 
 #include "config.h"
 #include "data.h"
+#include <signal.h>
+
+/* Set optional abort flag checked by Hyprland IPC calls */
+void hyprland_set_abort_flag(const volatile sig_atomic_t *flag);
 
 /* Initialize AppState */
 void app_state_init(AppState *state);

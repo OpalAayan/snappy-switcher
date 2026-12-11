@@ -124,7 +124,7 @@ ifeq ($(HAS_SYSTEMD),yes)
 	@echo ""
 	@echo "Installing systemd user service to $(SYSTEMD_USER_UNIT_DIR)..."
 	install -d $(SYSTEMD_USER_UNIT_DIR)
-	install -m 644 snappy-switcher.service $(SYSTEMD_USER_UNIT_DIR)/snappy-switcher.service
+	sed "s|/usr/bin/snappy-switcher|$(BINDIR)/snappy-switcher|g" snappy-switcher.service > $(SYSTEMD_USER_UNIT_DIR)/snappy-switcher.service && chmod 644 $(SYSTEMD_USER_UNIT_DIR)/snappy-switcher.service
 else
 	@echo ""
 	@echo "NOTE: systemd not detected — skipping service file installation."
@@ -162,7 +162,7 @@ install-user: $(TARGET)
 ifeq ($(HAS_SYSTEMD),yes)
 	@echo "Installing systemd user service..."
 	install -d $(HOME)/.config/systemd/user
-	install -m 644 snappy-switcher.service $(HOME)/.config/systemd/user/snappy-switcher.service
+	sed "s|/usr/bin/snappy-switcher|$(HOME)/.local/bin/snappy-switcher|g" snappy-switcher.service > $(HOME)/.config/systemd/user/snappy-switcher.service && chmod 644 $(HOME)/.config/systemd/user/snappy-switcher.service
 else
 	@echo "NOTE: systemd not detected — skipping service file."
 endif

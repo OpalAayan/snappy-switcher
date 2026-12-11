@@ -5,6 +5,7 @@
 #include "backend.h"
 #include "config.h"
 #include "data.h"
+#include "log.h"
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
@@ -17,15 +18,11 @@
 
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 
-#define LOG(fmt, ...) fprintf(stderr, "[WLR] " fmt "\n", ##__VA_ARGS__)
+#define LOG(fmt, ...) SNAPPY_LOG("WLR", fmt, ##__VA_ARGS__)
+#define VLOG(fmt, ...) SNAPPY_VLOG("WLR", fmt, ##__VA_ARGS__)
 
 static char *wlr_safe_strdup(const char *str) {
-  char *dup = strdup(str ? str : "");
-  if (!dup) {
-    static char empty[] = "";
-    return empty;
-  }
-  return dup;
+  return strdup(str ? str : "");
 }
 
 typedef struct WindowNode WindowNode;
@@ -58,28 +55,30 @@ static WlrBackendState backend_state = {0};
 
 // move window to the front of the activation history list
 static void move_window_to_front(WindowNode *window) {
-  if (!window || !backend_state.windows || window == backend_state.windows) {
+  if (!window || !backend_state.windows) {
     return;
   }
 
-  // remove window from the list
-  WindowNode **prev = &backend_state.windows;
-  WindowNode *curr = backend_state.windows;
+  if (window != backend_state.windows) {
+    // remove window from the list
+    WindowNode **prev = &backend_state.windows;
+    WindowNode *curr = backend_state.windows;
 
-  while (curr) {
-    if (curr == window) {
-      *prev = curr->next;
-      break;
+    while (curr) {
+      if (curr == window) {
+        *prev = curr->next;
+        break;
+      }
+      prev = &curr->next;
+      curr = curr->next;
     }
-    prev = &curr->next;
-    curr = curr->next;
+
+    // insert window to the front of the list
+    window->next = backend_state.windows;
+    backend_state.windows = window;
   }
 
-  // insert window to the front of the list
-  window->next = backend_state.windows;
-  backend_state.windows = window;
-
-  // update activation serial (smaller numbers mean more recently activated)
+  // update activation serial (larger numbers mean more recently activated)
   backend_state.activation_counter++;
   window->activation_serial = backend_state.activation_counter;
 }
@@ -88,16 +87,20 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
                                    uint32_t name, const char *interface,
                                    uint32_t version) {
   (void)data;
-  LOG("Registry global: %s (name: %u, version: %u)", interface, name, version);
+  VLOG("Registry global: %s (name: %u, version: %u)", interface, name, version);
 
   if (strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
-    backend_state.manager = wl_registry_bind(
-        registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 1);
-    LOG("Bound foreign toplevel manager");
+    if (!backend_state.manager) {
+      backend_state.manager = wl_registry_bind(
+          registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 1);
+      VLOG("Bound foreign toplevel manager");
+    }
   } else if (strcmp(interface, wl_seat_interface.name) == 0) {
-    backend_state.seat =
-        wl_registry_bind(registry, name, &wl_seat_interface, 1);
-    LOG("Bound seat");
+    if (!backend_state.seat) {
+      backend_state.seat =
+          wl_registry_bind(registry, name, &wl_seat_interface, 1);
+      VLOG("Bound seat");
+    }
   }
 }
 
@@ -106,7 +109,7 @@ static void registry_handle_global_remove(void *data,
                                           uint32_t name) {
   (void)data;
   (void)registry;
-  LOG("Registry global remove: %u", name);
+  VLOG("Registry global remove: %u", name);
 }
 
 static const struct wl_registry_listener registry_listener = {
@@ -124,7 +127,7 @@ toplevel_handle_title(void *data,
   if (window->title)
     free(window->title);
   window->title = strdup(title ? title : "");
-  LOG("Window title updated: %s", window->title);
+  VLOG("Window title updated: %s", window->title ? window->title : "");
 }
 
 static void
@@ -137,7 +140,7 @@ toplevel_handle_app_id(void *data,
   if (window->app_id)
     free(window->app_id);
   window->app_id = strdup(app_id ? app_id : "");
-  LOG("Window app_id updated: %s", window->app_id);
+  VLOG("Window app_id updated: %s", window->app_id ? window->app_id : "");
 }
 
 static void
@@ -147,7 +150,7 @@ toplevel_handle_output_enter(void *data,
   (void)data;
   (void)toplevel;
   (void)output;
-  LOG("Window entered output");
+  VLOG("Window entered output");
 }
 
 static void
@@ -157,7 +160,7 @@ toplevel_handle_output_leave(void *data,
   (void)data;
   (void)toplevel;
   (void)output;
-  LOG("Window left output");
+  VLOG("Window left output");
 }
 
 static void
@@ -186,7 +189,7 @@ toplevel_handle_state(void *data,
 
   // if window is active and wasn't before, move it to the front
   if (window->is_active && !was_active) {
-    LOG("Window became active: %s", window->title);
+    VLOG("Window became active: %s", window->title ? window->title : "");
     move_window_to_front(window);
   }
 }
@@ -197,7 +200,8 @@ toplevel_handle_done(void *data,
   WindowNode *window = (WindowNode *)data;
   (void)toplevel;
 
-  LOG("Window done: %s (app_id: %s)", window->title, window->app_id);
+  VLOG("Window done: %s (app_id: %s)", window->title ? window->title : "",
+       window->app_id ? window->app_id : "");
   backend_state.needs_refresh = 1;
 }
 
@@ -207,7 +211,7 @@ toplevel_handle_closed(void *data,
   WindowNode *window = (WindowNode *)data;
   (void)toplevel;
 
-  LOG("Window closed: %s", window->title);
+  VLOG("Window closed: %s", window->title ? window->title : "");
 
   WindowNode **prev = &backend_state.windows;
   WindowNode *curr = backend_state.windows;
@@ -240,7 +244,7 @@ toplevel_handle_parent(void *data,
   (void)data;
   (void)toplevel;
   (void)parent;
-  LOG("Window parent updated");
+  VLOG("Window parent updated");
 }
 
 static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_listener =
@@ -262,7 +266,7 @@ manager_handle_toplevel(void *data,
   (void)data;
   (void)manager;
 
-  LOG("New toplevel window");
+  VLOG("New toplevel window");
 
   WindowNode *window = malloc(sizeof(WindowNode));
   if (!window) {
@@ -274,7 +278,7 @@ manager_handle_toplevel(void *data,
   window->handle = toplevel;
   window->identifier = malloc(64);
   if (window->identifier) {
-    snprintf(window->identifier, 64, "wlr-%p", toplevel);
+    snprintf(window->identifier, 64, "wlr-%p", (void *)toplevel);
   }
 
   // initial activation serial is 0 (0 means never activated)
@@ -287,17 +291,21 @@ manager_handle_toplevel(void *data,
   zwlr_foreign_toplevel_handle_v1_add_listener(toplevel, &toplevel_listener,
                                                window);
 
-  LOG("Added window, total: %d", backend_state.window_count);
+  VLOG("Added window, total: %d", backend_state.window_count);
 }
 
 static void
 manager_handle_finished(void *data,
                         struct zwlr_foreign_toplevel_manager_v1 *manager) {
   (void)data;
-  (void)manager;
 
   LOG("Toplevel manager finished");
-  backend_state.manager = NULL;
+  if (manager) {
+    zwlr_foreign_toplevel_manager_v1_destroy(manager);
+  }
+  if (backend_state.manager == manager) {
+    backend_state.manager = NULL;
+  }
 }
 
 static const struct zwlr_foreign_toplevel_manager_v1_listener manager_listener =
@@ -326,11 +334,11 @@ static void cleanup_windows(void) {
 
 int wlr_backend_init(void) {
   if (backend_state.initialized) {
-    LOG("Already initialized");
+    VLOG("Already initialized");
     return 0;
   }
 
-  LOG("Initializing WLR backend...");
+  VLOG("Initializing WLR backend...");
 
   backend_state.display = wl_display_connect(NULL);
   if (!backend_state.display) {
@@ -341,19 +349,22 @@ int wlr_backend_init(void) {
   backend_state.registry = wl_display_get_registry(backend_state.display);
   if (!backend_state.registry) {
     LOG("Failed to get registry");
-    wl_display_disconnect(backend_state.display);
+    wlr_backend_cleanup();
     return -1;
   }
 
   wl_registry_add_listener(backend_state.registry, &registry_listener, NULL);
 
-  LOG("First roundtrip to get globals...");
-  wl_display_roundtrip(backend_state.display);
+  VLOG("First roundtrip to get globals...");
+  if (wl_display_roundtrip(backend_state.display) < 0) {
+    LOG("Failed during first roundtrip");
+    wlr_backend_cleanup();
+    return -1;
+  }
 
   if (!backend_state.manager) {
     LOG("No foreign toplevel manager found");
-    wl_registry_destroy(backend_state.registry);
-    wl_display_disconnect(backend_state.display);
+    wlr_backend_cleanup();
     return -1;
   }
 
@@ -364,8 +375,12 @@ int wlr_backend_init(void) {
   zwlr_foreign_toplevel_manager_v1_add_listener(backend_state.manager,
                                                 &manager_listener, NULL);
 
-  LOG("Second roundtrip to get initial windows...");
-  wl_display_roundtrip(backend_state.display);
+  VLOG("Second roundtrip to get initial windows...");
+  if (wl_display_roundtrip(backend_state.display) < 0) {
+    LOG("Failed during second roundtrip");
+    wlr_backend_cleanup();
+    return -1;
+  }
 
   // set activation serial for initial windows
   int counter = 0;
@@ -380,8 +395,8 @@ int wlr_backend_init(void) {
     curr = curr->next;
   }
 
-  LOG("WLR backend initialized with %d windows (%d active)",
-      backend_state.window_count, counter);
+  VLOG("WLR backend initialized with %d windows (%d active)",
+       backend_state.window_count, counter);
   backend_state.initialized = 1;
   backend_state.needs_refresh = 0;
 
@@ -389,7 +404,7 @@ int wlr_backend_init(void) {
 }
 
 void wlr_backend_cleanup(void) {
-  LOG("Cleaning up WLR backend");
+  VLOG("Cleaning up WLR backend");
 
   if (backend_state.manager) {
     zwlr_foreign_toplevel_manager_v1_destroy(backend_state.manager);
@@ -419,111 +434,157 @@ void wlr_backend_cleanup(void) {
   backend_state.activation_counter = 0;
 }
 
+static int wlr_pump_events(void) {
+  if (!backend_state.display)
+    return -1;
 
-static int wlr_compare_focus(const void *a, const void *b) {
-  const WindowInfo *wa = (const WindowInfo *)a;
-  const WindowInfo *wb = (const WindowInfo *)b;
-  if (wa->focus_history_id < wb->focus_history_id) return -1;
-  if (wa->focus_history_id > wb->focus_history_id) return 1;
+  while (wl_display_prepare_read(backend_state.display) != 0) {
+    if (wl_display_dispatch_pending(backend_state.display) < 0) {
+      LOG("Failed to dispatch pending wlr events: %s", strerror(errno));
+      return -1;
+    }
+  }
+
+  if (wl_display_flush(backend_state.display) < 0 && errno != EAGAIN) {
+    LOG("Failed to flush wlr display: %s", strerror(errno));
+    wl_display_cancel_read(backend_state.display);
+    return -1;
+  }
+
+  struct pollfd pfd = {
+      .fd = wl_display_get_fd(backend_state.display),
+      .events = POLLIN,
+  };
+
+  int pr = poll(&pfd, 1, 0);
+  if (pr < 0) {
+    if (errno == EINTR) {
+      wl_display_cancel_read(backend_state.display);
+      return 0;
+    }
+    LOG("Failed to poll wlr display: %s", strerror(errno));
+    wl_display_cancel_read(backend_state.display);
+    return -1;
+  }
+
+  if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+    LOG("WLR display disconnected (revents=0x%x)", pfd.revents);
+    wl_display_cancel_read(backend_state.display);
+    return -1;
+  }
+
+  if (pr > 0 && (pfd.revents & POLLIN)) {
+    if (wl_display_read_events(backend_state.display) < 0) {
+      LOG("Failed to read wlr display events: %s", strerror(errno));
+      return -1;
+    }
+  } else {
+    wl_display_cancel_read(backend_state.display);
+  }
+
+  if (wl_display_dispatch_pending(backend_state.display) < 0) {
+    LOG("Failed to dispatch wlr events: %s", strerror(errno));
+    return -1;
+  }
+
   return 0;
+}
+
+static int wlr_compare_nodes(const void *a, const void *b) {
+  const WindowNode *na = *(const WindowNode *const *)a;
+  const WindowNode *nb = *(const WindowNode *const *)b;
+
+  if (na->is_active != nb->is_active)
+    return na->is_active ? -1 : 1;
+
+  if (na->activation_serial != nb->activation_serial)
+    return (na->activation_serial > nb->activation_serial) ? -1 : 1;
+
+  const char *ida = na->identifier ? na->identifier : "";
+  const char *idb = nb->identifier ? nb->identifier : "";
+  return strcmp(ida, idb);
 }
 
 int wlr_get_windows(AppState *state, Config *config, bool is_linear) {
   (void)config;
-  (void)is_linear;  /* WLR backend has no workspace-based sorting */
+  (void)is_linear; /* WLR backend has no workspace-based sorting */
 
   if (!backend_state.initialized) {
     LOG("Backend not initialized");
     return -1;
   }
 
-  LOG("Getting windows from WLR backend...");
+  VLOG("Getting windows from WLR backend...");
 
   app_state_free(state);
   app_state_init(state);
 
-  // process pending events
-  while (wl_display_prepare_read(backend_state.display) != 0) {
-    wl_display_dispatch_pending(backend_state.display);
-  }
-  wl_display_flush(backend_state.display);
-
-  struct pollfd pfd = {.fd = wl_display_get_fd(backend_state.display),
-                       .events = POLLIN};
-
-  if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-    wl_display_read_events(backend_state.display);
-  } else {
-    wl_display_cancel_read(backend_state.display);
+  if (wlr_pump_events() < 0) {
+    return -1;
   }
 
-  wl_display_dispatch_pending(backend_state.display);
+  VLOG("Found %d windows via WLR protocol", backend_state.window_count);
 
-  LOG("Found %d windows via WLR protocol", backend_state.window_count);
-
-  if (backend_state.window_count == 0) {
-    LOG("No windows found");
+  if (backend_state.window_count <= 0) {
+    VLOG("No windows found");
     return 0;
   }
 
-  // sort windows by activation order
-  // the list is already sorted by activation order (most recently activated
-  // first)
-  WindowNode *curr = backend_state.windows;
-  int index = 0;
+  WindowNode **nodes =
+      malloc((size_t)backend_state.window_count * sizeof(WindowNode *));
+  if (!nodes) {
+    LOG("Failed to allocate temporary window array");
+    return -1;
+  }
 
-  while (curr) {
-    WindowInfo info;
-
-    if (curr->is_minimized) {
-      curr = curr->next;
+  int count = 0;
+  for (WindowNode *curr = backend_state.windows; curr; curr = curr->next) {
+    if (curr->is_minimized)
       continue;
+    if (count < backend_state.window_count) {
+      nodes[count++] = curr;
     }
+  }
 
-    info.address = wlr_safe_strdup(curr->identifier);
-    info.title = wlr_safe_strdup(curr->title ? curr->title : "Untitled");
-    info.class_name = wlr_safe_strdup(curr->app_id ? curr->app_id : "unknown");
+  if (count > 1) {
+    qsort(nodes, (size_t)count, sizeof(WindowNode *), wlr_compare_nodes);
+  }
+
+  for (int i = 0; i < count; i++) {
+    WindowNode *node = nodes[i];
+    WindowInfo info = {0};
+
+    info.address = wlr_safe_strdup(node->identifier);
+    info.title = wlr_safe_strdup(node->title ? node->title : "Untitled");
+    info.class_name = wlr_safe_strdup(node->app_id ? node->app_id : "unknown");
     info.workspace_id = 0;
     info.workspace_name = wlr_safe_strdup("");
-
-    // use activation serial as focus_history_id
-    // activation serial is larger for more recently activated
-    // for windows that have never been activated, give them a very large value
-    // to ensure they are at the end
-    if (curr->activation_serial == 0) {
-      info.focus_history_id = 10000 + index;
-    } else {
-      // activation serial is smaller for more recently activated (because we
-      // want the most recently activated at the front) use the maximum value
-      // minus the serial number to achieve this
-      info.focus_history_id = 1000 - curr->activation_serial;
+    if (!info.address || !info.title || !info.class_name ||
+        !info.workspace_name) {
+      window_info_free(&info);
+      LOG("Failed to allocate WindowInfo strings");
+      free(nodes);
+      return -1;
     }
 
-    info.is_active = curr->is_active;
+    info.focus_history_id = i;
+    info.is_active = node->is_active;
     info.is_floating = 0;
     info.is_pinned = false; /* wlroots backend has no pin concept */
     info.group_count = 1;
-    info.focus_history_id = curr->is_active ? 0 : info.focus_history_id;
 
     if (app_state_add(state, &info) < 0) {
       window_info_free(&info);
       LOG("Failed to add window to AppState");
     } else {
-      LOG("Added window %d: %s (%s), activation_serial: %lu", index, info.title,
-          info.class_name, (unsigned long)curr->activation_serial);
+      VLOG("Added window %d: %s (%s), activation_serial: %lu", i, info.title,
+           info.class_name, (unsigned long)node->activation_serial);
     }
-
-    curr = curr->next;
-    index++;
   }
 
-  // sort windows by focus_history_id (smaller numbers mean more recently
-  // activated)
-  if (state->count > 1) {
-    qsort(state->windows, state->count, sizeof(WindowInfo), wlr_compare_focus);
-  }
+  free(nodes);
 
-  LOG("Successfully processed %d windows", state->count);
+  VLOG("Successfully processed %d windows", state->count);
   return 0;
 }
 
@@ -533,23 +594,24 @@ void wlr_activate_window(const char *identifier) {
     return;
   }
 
-  LOG("Activating window: %s", identifier);
+  VLOG("Activating window: %s", identifier);
 
   WindowNode *curr = backend_state.windows;
   while (curr) {
     if (curr->identifier && strcmp(curr->identifier, identifier) == 0) {
-      LOG("Found window to activate: %s", curr->title);
+      VLOG("Found window to activate: %s", curr->title ? curr->title : "");
 
       // update activation history: move window to the front
       move_window_to_front(curr);
 
       // send activation request
       if (curr->handle && backend_state.seat) {
-        LOG("Activating window via WLR protocol: %s", curr->title);
+        VLOG("Activating window via WLR protocol: %s",
+             curr->title ? curr->title : "");
         zwlr_foreign_toplevel_handle_v1_activate(curr->handle,
                                                  backend_state.seat);
         wl_display_flush(backend_state.display);
-        LOG("Window activation sent");
+        VLOG("Window activation sent");
       }
       return;
     }
@@ -567,24 +629,9 @@ int wlr_backend_get_fd(void) {
   return wl_display_get_fd(backend_state.display);
 }
 
-void wlr_backend_dispatch(void) {
+int wlr_backend_dispatch(void) {
   if (!backend_state.initialized || !backend_state.display)
-    return;
+    return -1;
 
-  /* Drain all pending events from the wlr compositor connection.
-   * This keeps the socket buffer clear and prevents disconnects. */
-  while (wl_display_prepare_read(backend_state.display) != 0) {
-    wl_display_dispatch_pending(backend_state.display);
-  }
-  wl_display_flush(backend_state.display);
-
-  struct pollfd pfd = {.fd = wl_display_get_fd(backend_state.display),
-                       .events = POLLIN};
-
-  if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-    wl_display_read_events(backend_state.display);
-  } else {
-    wl_display_cancel_read(backend_state.display);
-  }
-  wl_display_dispatch_pending(backend_state.display);
+  return wlr_pump_events();
 }

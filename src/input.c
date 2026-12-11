@@ -3,6 +3,7 @@
 
 #include "input.h"
 #include "hyprland.h"
+#include "log.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -13,7 +14,8 @@
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
 
-#define LOG(fmt, ...) fprintf(stderr, "[Input] " fmt "\n", ##__VA_ARGS__)
+#define LOG(fmt, ...) SNAPPY_LOG("Input", fmt, ##__VA_ARGS__)
+#define VLOG(fmt, ...) SNAPPY_VLOG("Input", fmt, ##__VA_ARGS__)
 
 extern int output_scale;
 
@@ -30,12 +32,14 @@ static bool toggle_mode = false;
 static DismissType dismiss_type = DISMISS_TYPE_MODIFIER;
 static xkb_keysym_t dismiss_keysym = XKB_KEY_NoSymbol;
 static bool enter_primed_modifier = false;
+static bool input_visible = false;
 
 alt_release_callback_t on_alt_release = NULL;
 alt_release_callback_t on_escape = NULL;
 static AppState *app_state = NULL;
 
-/* Forward declaration: used by keyboard_enter before definition */
+/* Forward declarations: used by keyboard_enter before definition */
+static bool any_dismiss_mod_held_in(struct xkb_state *st);
 static bool any_dismiss_mod_held(void);
 
 /* Classify a dismiss key name.
@@ -123,7 +127,7 @@ void input_set_dismiss_modifier(const char *mod) {
       dismiss_type = DISMISS_TYPE_KEYCODE;
       dismiss_keysym = sym;
       dismiss_mod_count = 0;
-      LOG("Dismiss key: '%s' (keysym 0x%x, keycode tracking)", p, sym);
+      VLOG("Dismiss key: '%s' (keysym 0x%x, keycode tracking)", p, sym);
       return;
     }
 
@@ -144,12 +148,21 @@ void input_set_dismiss_modifier(const char *mod) {
     dismiss_mod_names[0] = storage[0];
     dismiss_mod_count = 1;
   }
-  LOG("Dismiss modifier: %s (%d mods, modifier tracking)", mod,
-      dismiss_mod_count);
+  VLOG("Dismiss modifier: %s (%d mods, modifier tracking)", mod,
+       dismiss_mod_count);
 }
 
 void input_set_toggle_mode(bool enabled) {
   toggle_mode = enabled;
+}
+
+void input_set_visible(bool is_visible) {
+  input_visible = is_visible;
+  if (!is_visible) {
+    enter_primed_modifier = false;
+    mod_was_held = false;
+    ignore_first_release = false;
+  }
 }
 
 void input_reset_alt_state(void) {
@@ -159,12 +172,12 @@ void input_reset_alt_state(void) {
      * The switcher will only close via Enter, Escape, or a second TOGGLE. */
     mod_was_held = false;
     ignore_first_release = false;
-    LOG("Modifier state reset (toggle mode - dismiss on release disabled)");
+    VLOG("Modifier state reset (toggle mode - dismiss on release disabled)");
   } else {
     /* NEXT/PREV mode: modifier IS held, arm the standard dismiss-on-release. */
     mod_was_held = true;
     ignore_first_release = true;
-    LOG("Modifier state reset");
+    VLOG("Modifier state reset");
   }
 }
 
@@ -172,7 +185,7 @@ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard,
                             uint32_t format, int fd, uint32_t size) {
   (void)keyboard;
   (void)data;
-  if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+  if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0) {
     close(fd);
     return;
   }
@@ -215,28 +228,30 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard,
   (void)keyboard;
   (void)serial;
   (void)surface;
-  app_state = (AppState *)data;
 
-  if (!xkb_st || !keys)
+  if (!input_visible || !xkb_keymap || !keys)
     return;
 
-  /* Prime XKB state with currently-held keys.
-   * This fixes the Wayland race condition where keyboard_modifiers
-   * arrives before the compositor has reported the full modifier state.
-   * By feeding the held keycodes into xkb_state here, the modifier
-   * bitmask will be correct when keyboard_modifiers fires next. */
+  app_state = (AppState *)data;
+
+  /* Inspect currently-held keys using a temporary xkb_state so persistent
+   * xkb_st stays driven exclusively by xkb_state_update_mask(). */
+  struct xkb_state *tmp_st = xkb_state_new(xkb_keymap);
+  if (!tmp_st)
+    return;
+
   uint32_t *key;
   wl_array_for_each(key, keys) {
-    xkb_state_update_key(xkb_st, *key + 8, XKB_KEY_DOWN);
+    xkb_state_update_key(tmp_st, *key + 8, XKB_KEY_DOWN);
   }
 
   /* For DISMISS_TYPE_MODIFIER: check if the dismiss modifier is active
    * after priming. This flag is used by keyboard_modifiers to resolve
    * the race where depressed=0 arrives despite the modifier being held. */
   if (dismiss_type == DISMISS_TYPE_MODIFIER && !toggle_mode) {
-    if (any_dismiss_mod_held()) {
+    if (any_dismiss_mod_held_in(tmp_st)) {
       enter_primed_modifier = true;
-      LOG("Dismiss modifier confirmed in keyboard_enter");
+      VLOG("Dismiss modifier confirmed in keyboard_enter");
     } else if (keys->size == 0) {
       /* Rapid alt-tab: the user released ALL keys (including the dismiss
        * modifier) before the compositor granted us keyboard focus.
@@ -244,7 +259,8 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard,
        * arrive after a fast Alt+Tab release. Auto-dismiss immediately
        * rather than waiting for a keyboard_modifiers event that would
        * confirm the empty state — the key_up was already lost. */
-      LOG("Rapid alt-tab: no keys held at keyboard_enter, auto-dismissing");
+      VLOG("Rapid alt-tab: no keys held at keyboard_enter, auto-dismissing");
+      xkb_state_unref(tmp_st);
       if (on_alt_release)
         on_alt_release();
       return;
@@ -253,15 +269,16 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard,
 
   /* For DISMISS_TYPE_KEYCODE: check if the target key is already
    * in the pressed-keys array from this very first frame. */
+  bool rapid_keycode_dismiss = false;
   if (dismiss_type == DISMISS_TYPE_KEYCODE &&
       dismiss_keysym != XKB_KEY_NoSymbol) {
     bool found = false;
     wl_array_for_each(key, keys) {
-      xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb_st, *key + 8);
+      xkb_keysym_t sym = xkb_state_key_get_one_sym(tmp_st, *key + 8);
       if (sym == dismiss_keysym) {
         mod_was_held = true;
         found = true;
-        LOG("Dismiss key primed from keyboard_enter");
+        VLOG("Dismiss key primed from keyboard_enter");
         break;
       }
     }
@@ -270,7 +287,7 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard,
      * e.g. bind is ALT+Tab but --mod SPACE was specified. */
     if (!found && !toggle_mode && app_state) {
       uint32_t mods_depressed =
-          xkb_state_serialize_mods(xkb_st, XKB_STATE_MODS_DEPRESSED);
+          xkb_state_serialize_mods(tmp_st, XKB_STATE_MODS_DEPRESSED);
       if (mods_depressed != 0) {
         /* A modifier IS held but it's not our dismiss key → real mismatch */
         mod_was_held = false;
@@ -283,16 +300,19 @@ static void keyboard_enter(void *data, struct wl_keyboard *keyboard,
             mods_depressed);
       } else if (keys->size == 0) {
         /* No keys and no modifiers held → rapid tap, auto-dismiss */
-        if (on_alt_release)
-          on_alt_release();
+        rapid_keycode_dismiss = true;
       }
       /* keys->size > 0 && depressed == 0: non-modifier keys held without
        * our dismiss key — unusual but harmless; let keyboard_key handle it */
     }
   }
 
-  LOG("keyboard_enter: primed %zu held keys",
-      keys->size / sizeof(uint32_t));
+  VLOG("keyboard_enter: primed %zu held keys",
+       keys->size / sizeof(uint32_t));
+  xkb_state_unref(tmp_st);
+
+  if (rapid_keycode_dismiss && on_alt_release)
+    on_alt_release();
 }
 
 static void keyboard_leave(void *data, struct wl_keyboard *keyboard,
@@ -309,10 +329,11 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
   (void)keyboard;
   (void)serial;
   (void)time;
-  app_state = (AppState *)data;
 
-  if (!xkb_st || !app_state)
+  if (!input_visible || !xkb_st || !data)
     return;
+
+  app_state = (AppState *)data;
 
   xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb_st, key + 8);
 
@@ -408,13 +429,19 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
   }
 }
 
-static bool any_dismiss_mod_held(void) {
+static bool any_dismiss_mod_held_in(struct xkb_state *st) {
+  if (!st)
+    return false;
   for (int i = 0; i < dismiss_mod_count; i++) {
-    if (xkb_state_mod_name_is_active(xkb_st, dismiss_mod_names[i],
+    if (xkb_state_mod_name_is_active(st, dismiss_mod_names[i],
                                      XKB_STATE_MODS_EFFECTIVE))
       return true;
   }
   return false;
+}
+
+static bool any_dismiss_mod_held(void) {
+  return any_dismiss_mod_held_in(xkb_st);
 }
 
 static void keyboard_modifiers(void *data, struct wl_keyboard *keyboard,
@@ -423,11 +450,15 @@ static void keyboard_modifiers(void *data, struct wl_keyboard *keyboard,
                                uint32_t group) {
   (void)keyboard;
   (void)serial;
-  app_state = (AppState *)data;
 
   if (!xkb_st)
     return;
   xkb_state_update_mask(xkb_st, depressed, latched, locked, 0, 0, group);
+
+  if (!input_visible)
+    return;
+
+  app_state = (AppState *)data;
 
   /* Keycode-based dismiss is handled entirely in keyboard_key;
    * skip all modifier-based dismiss logic. */
@@ -456,7 +487,7 @@ static void keyboard_modifiers(void *data, struct wl_keyboard *keyboard,
        * Trust the enter-based priming and wait for the real release. */
       mod_was_held = true;
       enter_primed_modifier = false;
-      LOG("Modifier race resolved via keyboard_enter priming");
+      VLOG("Modifier race resolved via keyboard_enter priming");
     } else {
       /* Modifier is NOT held and NOT primed from keyboard_enter.
        * Two sub-scenarios:

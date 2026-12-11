@@ -1,5 +1,5 @@
 [Unit]
-Description=Snappy Switcher - Alt+Tab Window Switcher for Hyprland
+Description=Snappy Switcher - Alt+Tab Window Switcher for Wayland Compositors
 Documentation=https://github.com/OpalAayan/snappy-switcher
 
 # Ordering: start after the graphical session is established
@@ -8,7 +8,6 @@ PartOf=graphical-session.target
 
 # Pre-flight checks — don't even attempt to start unless these are true
 ConditionEnvironment=WAYLAND_DISPLAY
-ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
 
 # Rate-limit restarts: max 5 attempts within 30s, then stop trying
 # (these directives MUST be in [Unit], not [Service])
@@ -51,8 +50,10 @@ CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
+ConfigurationDirectory=snappy-switcher
 # Allow write to XDG_RUNTIME_DIR (Wayland/Hyprland sockets + our IPC socket)
-ReadWritePaths=/run/user
+# and user config directory for first-run creation
+ReadWritePaths=/run/user -%h/.config
 
 # Network is not needed
 RestrictAddressFamilies=AF_UNIX

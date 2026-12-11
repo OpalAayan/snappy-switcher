@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "icons.h"
+#include "log.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -17,7 +18,8 @@
 #include <librsvg/rsvg.h>
 #endif
 
-#define LOG(fmt, ...) fprintf(stderr, "[Icons] " fmt "\n", ##__VA_ARGS__)
+#define LOG(fmt, ...) SNAPPY_LOG("Icons", fmt, ##__VA_ARGS__)
+#define VLOG(fmt, ...) SNAPPY_VLOG("Icons", fmt, ##__VA_ARGS__)
 #define MAX_CACHE 256
 #define MAX_PATH 512
 
@@ -102,6 +104,7 @@ typedef struct {
 
 static IconCacheEntry icon_cache[MAX_CACHE];
 static int cache_count = 0;
+static int cache_next_evict = 0;
 static char current_theme[64] = "Tela-dracula";
 static char fallback_theme_name[64] = "Tela-circle-dracula";
 static Config *icon_cfg = NULL;
@@ -164,6 +167,34 @@ static const char *get_mapped_class(const char *class_name) {
  * PATH INITIALIZATION
  * ========================================================================= */
 
+static void normalize_dir_path(char *path) {
+  size_t len = strlen(path);
+  while (len > 1 && path[len - 1] == '/') {
+    path[--len] = '\0';
+  }
+}
+
+static bool dir_already_added(const char **dirs, int count, const char *path) {
+  for (int i = 0; i < count; i++) {
+    if (strcmp(dirs[i], path) == 0)
+      return true;
+  }
+  return false;
+}
+
+static void join_dir(char *dst, size_t dst_size, const char *base,
+                     const char *sub) {
+  char clean_base[MAX_PATH];
+  snprintf(clean_base, sizeof(clean_base), "%s", base);
+  normalize_dir_path(clean_base);
+  if (strcmp(clean_base, "/") == 0) {
+    snprintf(dst, dst_size, "/%s", sub);
+  } else {
+    snprintf(dst, dst_size, "%s/%s", clean_base, sub);
+  }
+  normalize_dir_path(dst);
+}
+
 static void init_paths(void) {
   const char *home = getenv("HOME");
   const char *data_home = getenv("XDG_DATA_HOME");
@@ -175,29 +206,41 @@ static void init_paths(void) {
    * ----------------------------------------------------------- */
 
   /* $HOME/.icons */
-  if (home) {
-    snprintf(user_icons_path, sizeof(user_icons_path), "%s/.icons", home);
-    icon_dirs[icon_idx++] = user_icons_path;
+  if (home && home[0]) {
+    join_dir(user_icons_path, sizeof(user_icons_path), home, ".icons");
+    if (!dir_already_added(icon_dirs, icon_idx, user_icons_path)) {
+      icon_dirs[icon_idx++] = user_icons_path;
+    }
   }
 
   /* $XDG_DATA_HOME/icons  (or ~/.local/share/icons) */
-  if (data_home) {
-    snprintf(user_icons_path2, sizeof(user_icons_path2), "%s/icons", data_home);
-  } else if (home) {
-    snprintf(user_icons_path2, sizeof(user_icons_path2),
-             "%s/.local/share/icons", home);
+  if (data_home && data_home[0]) {
+    join_dir(user_icons_path2, sizeof(user_icons_path2), data_home, "icons");
+    if (!dir_already_added(icon_dirs, icon_idx, user_icons_path2)) {
+      icon_dirs[icon_idx++] = user_icons_path2;
+    }
+  } else if (home && home[0]) {
+    join_dir(user_icons_path2, sizeof(user_icons_path2), home,
+             ".local/share/icons");
+    if (!dir_already_added(icon_dirs, icon_idx, user_icons_path2)) {
+      icon_dirs[icon_idx++] = user_icons_path2;
+    }
   }
-  icon_dirs[icon_idx++] = user_icons_path2;
 
   /* $XDG_DATA_HOME/applications  (or ~/.local/share/applications) */
-  if (data_home) {
-    snprintf(user_desktop_path, sizeof(user_desktop_path), "%s/applications",
-             data_home);
-  } else if (home) {
-    snprintf(user_desktop_path, sizeof(user_desktop_path),
-             "%s/.local/share/applications", home);
+  if (data_home && data_home[0]) {
+    join_dir(user_desktop_path, sizeof(user_desktop_path), data_home,
+             "applications");
+    if (!dir_already_added(desktop_dirs, desktop_idx, user_desktop_path)) {
+      desktop_dirs[desktop_idx++] = user_desktop_path;
+    }
+  } else if (home && home[0]) {
+    join_dir(user_desktop_path, sizeof(user_desktop_path), home,
+             ".local/share/applications");
+    if (!dir_already_added(desktop_dirs, desktop_idx, user_desktop_path)) {
+      desktop_dirs[desktop_idx++] = user_desktop_path;
+    }
   }
-  desktop_dirs[desktop_idx++] = user_desktop_path;
 
   /* -----------------------------------------------------------
    * Step 2: Parse XDG_DATA_DIRS (colon-separated)
@@ -230,17 +273,23 @@ static void init_paths(void) {
     if (tlen > 0) {
       /* Icon path: <token>/icons */
       if (icon_idx < 62) { /* leave room for pixmaps + NULL */
-        snprintf(dyn_icon_paths[icon_idx], MAX_PATH, "%s/icons", token);
-        icon_dirs[icon_idx] = dyn_icon_paths[icon_idx];
-        icon_idx++;
+        join_dir(dyn_icon_paths[icon_idx], MAX_PATH, token, "icons");
+        if (!dir_already_added(icon_dirs, icon_idx,
+                               dyn_icon_paths[icon_idx])) {
+          icon_dirs[icon_idx] = dyn_icon_paths[icon_idx];
+          icon_idx++;
+        }
       }
 
       /* Desktop path: <token>/applications */
       if (desktop_idx < 63) { /* leave room for NULL */
-        snprintf(dyn_desktop_paths[desktop_idx], MAX_PATH, "%s/applications",
-                 token);
-        desktop_dirs[desktop_idx] = dyn_desktop_paths[desktop_idx];
-        desktop_idx++;
+        join_dir(dyn_desktop_paths[desktop_idx], MAX_PATH, token,
+                 "applications");
+        if (!dir_already_added(desktop_dirs, desktop_idx,
+                               dyn_desktop_paths[desktop_idx])) {
+          desktop_dirs[desktop_idx] = dyn_desktop_paths[desktop_idx];
+          desktop_idx++;
+        }
       }
     }
 
@@ -250,7 +299,8 @@ static void init_paths(void) {
   /* -----------------------------------------------------------
    * Step 4: Legacy fallback — pixmaps
    * ----------------------------------------------------------- */
-  if (icon_idx < 63) {
+  if (icon_idx < 63 &&
+      !dir_already_added(icon_dirs, icon_idx, "/usr/share/pixmaps")) {
     icon_dirs[icon_idx++] = "/usr/share/pixmaps";
   }
 
@@ -267,7 +317,7 @@ static void init_paths(void) {
 
 static char *find_icon_in_theme(const char *theme, const char *icon_name,
                                 int size) {
-  static char path[MAX_PATH];
+  static char path[MAX_PATH * 2];
   (void)size; /* Size hint not used currently */
 
   const char *sizes[] = {"scalable", "512x512", "256x256", "128x128",
@@ -282,13 +332,28 @@ static char *find_icon_in_theme(const char *theme, const char *icon_name,
     if (!icon_dirs[d][0])
       continue;
 
+    char theme_root[MAX_PATH];
+    snprintf(theme_root, sizeof(theme_root), "%s/%s", icon_dirs[d], theme);
+    if (access(theme_root, X_OK) != 0)
+      continue;
+
     /* Try theme/size/category/icon format */
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+      char size_dir[MAX_PATH + 32];
+      snprintf(size_dir, sizeof(size_dir), "%s/%s", theme_root, sizes[s]);
+      if (access(size_dir, X_OK) != 0)
+        continue;
+
       for (size_t c = 0; c < sizeof(categories) / sizeof(categories[0]); c++) {
+        char cat_dir[MAX_PATH + 64];
+        snprintf(cat_dir, sizeof(cat_dir), "%s/%s", size_dir, categories[c]);
+        if (access(cat_dir, X_OK) != 0)
+          continue;
+
         for (size_t e = 0; e < sizeof(extensions) / sizeof(extensions[0]);
              e++) {
-          snprintf(path, sizeof(path), "%s/%s/%s/%s/%s%s", icon_dirs[d], theme,
-                   sizes[s], categories[c], icon_name, extensions[e]);
+          snprintf(path, sizeof(path), "%s/%s%s", cat_dir, icon_name,
+                   extensions[e]);
           if (file_exists(path))
             return path;
         }
@@ -297,11 +362,21 @@ static char *find_icon_in_theme(const char *theme, const char *icon_name,
 
     /* Try theme/category/size/icon format (alternate layout) */
     for (size_t c = 0; c < sizeof(categories) / sizeof(categories[0]); c++) {
+      char cat_dir[MAX_PATH + 32];
+      snprintf(cat_dir, sizeof(cat_dir), "%s/%s", theme_root, categories[c]);
+      if (access(cat_dir, X_OK) != 0)
+        continue;
+
       for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        char size_dir[MAX_PATH + 64];
+        snprintf(size_dir, sizeof(size_dir), "%s/%s", cat_dir, sizes[s]);
+        if (access(size_dir, X_OK) != 0)
+          continue;
+
         for (size_t e = 0; e < sizeof(extensions) / sizeof(extensions[0]);
              e++) {
-          snprintf(path, sizeof(path), "%s/%s/%s/%s/%s%s", icon_dirs[d], theme,
-                   categories[c], sizes[s], icon_name, extensions[e]);
+          snprintf(path, sizeof(path), "%s/%s%s", size_dir, icon_name,
+                   extensions[e]);
           if (file_exists(path))
             return path;
         }
@@ -410,7 +485,7 @@ static char *find_desktop_file_by_scan(const char *class_name) {
         if (desktop_is_no_display(found_path))
           continue;
         closedir(dir);
-        LOG("Found desktop file: %s", found_path);
+        VLOG("Found desktop file: %s", found_path);
         return found_path;
       }
     }
@@ -438,7 +513,7 @@ static char *find_desktop_file_by_scan(const char *class_name) {
       snprintf(found_path, sizeof(found_path), "%s/%s", desktop_dirs[d], name);
       if (desktop_matches_wm_class(found_path, class_name)) {
         closedir(dir);
-        LOG("Found desktop file (by StartupWMClass): %s", found_path);
+        VLOG("Found desktop file (by StartupWMClass): %s", found_path);
         return found_path;
       }
     }
@@ -537,6 +612,7 @@ static char *find_desktop_icon(const char *class_name) {
 
   /* Fallback: use lowercase class name as icon name */
   strncpy(icon_name, lowercase, sizeof(icon_name) - 1);
+  icon_name[sizeof(icon_name) - 1] = '\0';
   return icon_name;
 }
 
@@ -546,6 +622,9 @@ static char *find_desktop_icon(const char *class_name) {
 
 /* Load PNG icon with high-quality scaling */
 static cairo_surface_t *load_png_icon(const char *path, int size) {
+  if (size <= 0)
+    return NULL;
+
   cairo_surface_t *surface = cairo_image_surface_create_from_png(path);
   if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
     cairo_surface_destroy(surface);
@@ -554,11 +633,27 @@ static cairo_surface_t *load_png_icon(const char *path, int size) {
 
   int orig_w = cairo_image_surface_get_width(surface);
   int orig_h = cairo_image_surface_get_height(surface);
+  if (orig_w <= 0 || orig_h <= 0) {
+    cairo_surface_destroy(surface);
+    return NULL;
+  }
 
   if (orig_w != size || orig_h != size) {
     cairo_surface_t *scaled =
         cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
+    if (cairo_surface_status(scaled) != CAIRO_STATUS_SUCCESS) {
+      cairo_surface_destroy(scaled);
+      cairo_surface_destroy(surface);
+      return NULL;
+    }
+
     cairo_t *cr = cairo_create(scaled);
+    if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+      cairo_destroy(cr);
+      cairo_surface_destroy(scaled);
+      cairo_surface_destroy(surface);
+      return NULL;
+    }
 
     double scale_x = (double)size / orig_w;
     double scale_y = (double)size / orig_h;
@@ -585,7 +680,7 @@ static cairo_surface_t *load_png_icon(const char *path, int size) {
  * Used when an SVG path was resolved but HAVE_RSVG is not available,
  * or when the SVG render itself failed. */
 static cairo_surface_t *find_png_fallback(const char *icon_name, int size) {
-  char try_path[MAX_PATH];
+  char try_path[MAX_PATH * 2];
   /* Include user's active themes before falling back to hicolor/Adwaita */
   const char *themes[] = {current_theme, fallback_theme_name, "hicolor", "Adwaita"};
   const char *raster_sizes[] = {"512x512", "256x256", "128x128", "64x64",
@@ -593,20 +688,37 @@ static cairo_surface_t *find_png_fallback(const char *icon_name, int size) {
   const char *categories[] = {"apps", "applications"};
 
   for (size_t t = 0; t < sizeof(themes) / sizeof(themes[0]); t++) {
-    for (size_t rs = 0; rs < sizeof(raster_sizes) / sizeof(raster_sizes[0]);
-         rs++) {
-      for (int d = 0; icon_dirs[d]; d++) {
-        if (!icon_dirs[d][0])
+    for (int d = 0; icon_dirs[d]; d++) {
+      if (!icon_dirs[d][0])
+        continue;
+
+      char theme_root[MAX_PATH];
+      snprintf(theme_root, sizeof(theme_root), "%s/%s", icon_dirs[d],
+               themes[t]);
+      if (access(theme_root, X_OK) != 0)
+        continue;
+
+      for (size_t rs = 0; rs < sizeof(raster_sizes) / sizeof(raster_sizes[0]);
+           rs++) {
+        char size_dir[MAX_PATH + 32];
+        snprintf(size_dir, sizeof(size_dir), "%s/%s", theme_root,
+                 raster_sizes[rs]);
+        if (access(size_dir, X_OK) != 0)
           continue;
+
         for (size_t cat = 0; cat < sizeof(categories) / sizeof(categories[0]);
              cat++) {
-          snprintf(try_path, sizeof(try_path), "%s/%s/%s/%s/%s.png",
-                   icon_dirs[d], themes[t], raster_sizes[rs], categories[cat],
-                   icon_name);
+          char cat_dir[MAX_PATH + 64];
+          snprintf(cat_dir, sizeof(cat_dir), "%s/%s", size_dir,
+                   categories[cat]);
+          if (access(cat_dir, X_OK) != 0)
+            continue;
+
+          snprintf(try_path, sizeof(try_path), "%s/%s.png", cat_dir, icon_name);
           if (file_exists(try_path)) {
             cairo_surface_t *s = load_png_icon(try_path, size);
             if (s) {
-              LOG("PNG fallback loaded: %s", try_path);
+              VLOG("PNG fallback loaded: %s", try_path);
               return s;
             }
           }
@@ -620,7 +732,7 @@ static cairo_surface_t *find_png_fallback(const char *icon_name, int size) {
   if (file_exists(try_path)) {
     cairo_surface_t *s = load_png_icon(try_path, size);
     if (s) {
-      LOG("PNG fallback loaded (pixmaps): %s", try_path);
+      VLOG("PNG fallback loaded (pixmaps): %s", try_path);
       return s;
     }
   }
@@ -631,6 +743,9 @@ static cairo_surface_t *find_png_fallback(const char *icon_name, int size) {
 #ifdef HAVE_RSVG
 /* Load SVG icon via librsvg with robust viewport handling */
 static cairo_surface_t *load_svg_icon(const char *path, int size) {
+  if (size <= 0)
+    return NULL;
+
   GError *error = NULL;
   RsvgHandle *handle = rsvg_handle_new_from_file(path, &error);
   if (!handle) {
@@ -646,6 +761,7 @@ static cairo_surface_t *load_svg_icon(const char *path, int size) {
       cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
   if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
     LOG("Failed to create cairo surface for SVG");
+    cairo_surface_destroy(surface);
     g_object_unref(handle);
     return NULL;
   }
@@ -653,6 +769,7 @@ static cairo_surface_t *load_svg_icon(const char *path, int size) {
   cairo_t *cr = cairo_create(surface);
   if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
     LOG("Failed to create cairo context for SVG");
+    cairo_destroy(cr);
     cairo_surface_destroy(surface);
     g_object_unref(handle);
     return NULL;
@@ -715,7 +832,7 @@ static cairo_surface_t *load_svg_icon(const char *path, int size) {
   }
 
   if (!has_content) {
-    LOG("SVG rendered but appears empty: %s", path);
+    VLOG("SVG rendered but appears empty: %s", path);
     /* Don't fail - some icons may be intentionally sparse */
   }
 
@@ -727,6 +844,9 @@ static cairo_surface_t *load_svg_icon(const char *path, int size) {
 /* Load raster formats (.jpg, .jpeg, .xpm, .webp, etc.) via GdkPixbuf
  * and scale cleanly to target icon size. */
 static cairo_surface_t *load_pixbuf_icon(const char *path, int size) {
+  if (size <= 0)
+    return NULL;
+
   GError *error = NULL;
   GdkPixbuf *pixbuf = gdk_pixbuf_new_from_file(path, &error);
   if (!pixbuf) {
@@ -743,6 +863,11 @@ static cairo_surface_t *load_pixbuf_icon(const char *path, int size) {
   int rowstride = gdk_pixbuf_get_rowstride(pixbuf);
   const guchar *pixels = gdk_pixbuf_get_pixels(pixbuf);
   gboolean has_alpha = gdk_pixbuf_get_has_alpha(pixbuf);
+
+  if (pw <= 0 || ph <= 0 || n_ch < (has_alpha ? 4 : 3) || !pixels) {
+    g_object_unref(pixbuf);
+    return NULL;
+  }
 
   cairo_surface_t *raw =
       cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
@@ -786,7 +911,19 @@ static cairo_surface_t *load_pixbuf_icon(const char *path, int size) {
   if (pw != size || ph != size) {
     cairo_surface_t *scaled =
         cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
+    if (cairo_surface_status(scaled) != CAIRO_STATUS_SUCCESS) {
+      cairo_surface_destroy(scaled);
+      cairo_surface_destroy(raw);
+      return NULL;
+    }
+
     cairo_t *cr = cairo_create(scaled);
+    if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+      cairo_destroy(cr);
+      cairo_surface_destroy(scaled);
+      cairo_surface_destroy(raw);
+      return NULL;
+    }
 
     double scale_x = (double)size / pw;
     double scale_y = (double)size / ph;
@@ -879,7 +1016,7 @@ static cairo_surface_t *load_icon_by_theme_name(const char *icon_name,
   if (!icon_path)
     return NULL;
 
-  LOG("Loading icon: %s", icon_path);
+  VLOG("Loading icon: %s", icon_path);
   return load_icon_from_path(icon_path, size, icon_name);
 }
 
@@ -890,7 +1027,7 @@ static cairo_surface_t *resolve_and_load_icon(const char *identifier,
     return NULL;
 
   char *icon_name = find_desktop_icon(identifier);
-  LOG("Class '%s' -> icon '%s'", identifier, icon_name ? icon_name : "(null)");
+  VLOG("Class '%s' -> icon '%s'", identifier, icon_name ? icon_name : "(null)");
   if (!icon_name)
     return NULL;
 
@@ -903,7 +1040,7 @@ static cairo_surface_t *resolve_and_load_icon(const char *identifier,
 
   /* 1. If Icon= in .desktop was an absolute path */
   if (resolved_name[0] == '/' && file_exists(resolved_name)) {
-    LOG("Loading absolute path icon: %s", resolved_name);
+    VLOG("Loading absolute path icon: %s", resolved_name);
     const char *slash = strrchr(resolved_name, '/');
     const char *base = slash ? slash + 1 : resolved_name;
     char base_name[256];
@@ -916,7 +1053,7 @@ static cairo_surface_t *resolve_and_load_icon(const char *identifier,
     surface = load_icon_from_path(resolved_name, size, base_name);
     if (surface)
       return surface;
-    LOG("Direct load failed, trying theme search for: %s", resolved_name);
+    VLOG("Direct load failed, trying theme search for: %s", resolved_name);
   }
 
   /* 2. Search icon themes for resolved_name */
@@ -939,6 +1076,7 @@ static cairo_surface_t *resolve_and_load_icon(const char *identifier,
 
 /* Initialize icon system */
 void icons_init(const char *theme_name, const char *fallback) {
+  icons_cleanup();
   init_paths();
 
   if (theme_name && theme_name[0]) {
@@ -951,7 +1089,9 @@ void icons_init(const char *theme_name, const char *fallback) {
   }
 
   cache_count = 0;
-  LOG("Initialized: theme=%s, fallback=%s", current_theme, fallback_theme_name);
+  cache_next_evict = 0;
+  VLOG("Initialized: theme=%s, fallback=%s", current_theme,
+       fallback_theme_name);
 }
 
 /* Load app icon by class name */
@@ -975,7 +1115,7 @@ cairo_surface_t *load_app_icon(const char *class_name, int size) {
   /* 2. Priority 0: Check user [custom_icons] override from config.ini */
   const char *custom_target = get_custom_icon(class_name);
   if (custom_target && custom_target[0]) {
-    LOG("Custom icon override for '%s' -> '%s'", class_name, custom_target);
+    VLOG("Custom icon override for '%s' -> '%s'", class_name, custom_target);
     if (strchr(custom_target, '/') != NULL) {
       /* Explicit file path (.png, .svg, .jpg, etc.) */
       if (file_exists(custom_target)) {
@@ -998,11 +1138,11 @@ cairo_surface_t *load_app_icon(const char *class_name, int size) {
   if (!surface) {
     const char *mapped_class = get_mapped_class(class_name);
     if (mapped_class) {
-      LOG("Mapped class '%s' -> '%s'", class_name, mapped_class);
+      VLOG("Mapped class '%s' -> '%s'", class_name, mapped_class);
       surface = resolve_and_load_icon(mapped_class, size);
       if (!surface && strcasecmp(mapped_class, class_name) != 0) {
-        LOG("Mapped icon '%s' not found, retrying with raw class '%s'",
-            mapped_class, class_name);
+        VLOG("Mapped icon '%s' not found, retrying with raw class '%s'",
+             mapped_class, class_name);
       }
     }
   }
@@ -1013,15 +1153,23 @@ cairo_surface_t *load_app_icon(const char *class_name, int size) {
   }
 
   /* 5. Cache result (including original class_name for cache lookup consistency) */
+  int slot;
   if (cache_count < MAX_CACHE) {
-    strncpy(icon_cache[cache_count].class_name, class_name, 127);
-    icon_cache[cache_count].class_name[127] = '\0';
-    icon_cache[cache_count].size = size;
-    icon_cache[cache_count].surface = surface;
-    if (surface) {
-      cairo_surface_reference(surface);
+    slot = cache_count++;
+  } else {
+    slot = cache_next_evict;
+    cache_next_evict = (cache_next_evict + 1) % MAX_CACHE;
+    if (icon_cache[slot].surface) {
+      cairo_surface_destroy(icon_cache[slot].surface);
+      icon_cache[slot].surface = NULL;
     }
-    cache_count++;
+  }
+  strncpy(icon_cache[slot].class_name, class_name, 127);
+  icon_cache[slot].class_name[127] = '\0';
+  icon_cache[slot].size = size;
+  icon_cache[slot].surface = surface;
+  if (surface) {
+    cairo_surface_reference(surface);
   }
 
   return surface;
@@ -1055,5 +1203,6 @@ void icons_cleanup(void) {
     }
   }
   cache_count = 0;
-  LOG("Cache cleared");
+  cache_next_evict = 0;
+  VLOG("Cache cleared");
 }

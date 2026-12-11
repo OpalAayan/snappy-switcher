@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "config.h"
+#include "log.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -11,7 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define LOG(fmt, ...) fprintf(stderr, "[Config] " fmt "\n", ##__VA_ARGS__)
+#define LOG(fmt, ...) SNAPPY_LOG("Config", fmt, ##__VA_ARGS__)
+#define VLOG(fmt, ...) SNAPPY_VLOG("Config", fmt, ##__VA_ARGS__)
 
 /* --- Defaults ("Snappy Slate" Theme) --- */
 static void set_defaults(Config *cfg) {
@@ -53,15 +55,46 @@ static void set_defaults(Config *cfg) {
   // cfg->error_width = 480;
   // cfg->error_height = 160;
   cfg->error_font_size = 13;
-  strncpy(cfg->icon_theme, "Tela-dracula", sizeof(cfg->icon_theme) - 1);
-  strncpy(cfg->icon_fallback, "Tela-circle-dracula",
-          sizeof(cfg->icon_fallback) - 1);
+  snprintf(cfg->icon_theme, sizeof(cfg->icon_theme), "%s", "Tela-dracula");
+  snprintf(cfg->icon_fallback, sizeof(cfg->icon_fallback), "%s",
+           "Tela-circle-dracula");
   cfg->show_letter_fallback = true;
 
   /* Font */
-  strncpy(cfg->font_family, "Sans", sizeof(cfg->font_family) - 1);
-  strncpy(cfg->font_weight, "Bold", sizeof(cfg->font_weight) - 1);
+  snprintf(cfg->font_family, sizeof(cfg->font_family), "%s", "Sans");
+  snprintf(cfg->font_weight, sizeof(cfg->font_weight), "%s", "Bold");
   cfg->title_size = 10;
+}
+
+static void validate_config(Config *cfg) {
+  if (!cfg)
+    return;
+  if (cfg->max_cols < 1)
+    cfg->max_cols = 1;
+  if (cfg->card_width <= 0)
+    cfg->card_width = 160;
+  if (cfg->card_height <= 0)
+    cfg->card_height = 140;
+  if (cfg->icon_size <= 0)
+    cfg->icon_size = 56;
+  if (cfg->title_size <= 0)
+    cfg->title_size = 10;
+  if (cfg->icon_letter_size <= 0)
+    cfg->icon_letter_size = 24;
+  if (cfg->error_font_size <= 0)
+    cfg->error_font_size = 13;
+  if (cfg->padding < 0)
+    cfg->padding = 0;
+  if (cfg->card_gap < 0)
+    cfg->card_gap = 0;
+  if (cfg->card_radius < 0)
+    cfg->card_radius = 0;
+  if (cfg->icon_radius < 0)
+    cfg->icon_radius = 0;
+  if (cfg->border_width < 0)
+    cfg->border_width = 0;
+  if (cfg->card_border_width < 0)
+    cfg->card_border_width = 0;
 }
 
 /* --- Hex Color Helper (supports #RRGGBB and #RRGGBBAA) --- */
@@ -81,12 +114,13 @@ static uint32_t parse_hex_color(const char *str) {
 static char *trim(char *str) {
   if (!str)
     return str;
-  while (isspace(*str))
+  while (isspace((unsigned char)*str))
     str++;
   if (*str == '\0')
     return str;
   char *end = str + strlen(str) - 1;
-  while (end > str && (isspace(*end) || *end == '\n' || *end == '\r'))
+  while (end > str &&
+         (isspace((unsigned char)*end) || *end == '\n' || *end == '\r'))
     *end-- = '\0';
   return str;
 }
@@ -178,9 +212,9 @@ static void apply_value(Config *cfg, const char *section, const char *key,
   /* Icons */
   else if (strcasecmp(section, "icons") == 0) {
     if (strcasecmp(key, "theme") == 0)
-      strncpy(cfg->icon_theme, val, sizeof(cfg->icon_theme) - 1);
+      snprintf(cfg->icon_theme, sizeof(cfg->icon_theme), "%s", val);
     else if (strcasecmp(key, "fallback") == 0)
-      strncpy(cfg->icon_fallback, val, sizeof(cfg->icon_fallback) - 1);
+      snprintf(cfg->icon_fallback, sizeof(cfg->icon_fallback), "%s", val);
     else if (strcasecmp(key, "show_letter_fallback") == 0)
       cfg->show_letter_fallback =
           (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
@@ -188,9 +222,9 @@ static void apply_value(Config *cfg, const char *section, const char *key,
   /* Font */
   else if (strcasecmp(section, "font") == 0) {
     if (strcasecmp(key, "family") == 0)
-      strncpy(cfg->font_family, val, sizeof(cfg->font_family) - 1);
+      snprintf(cfg->font_family, sizeof(cfg->font_family), "%s", val);
     else if (strcasecmp(key, "weight") == 0)
-      strncpy(cfg->font_weight, val, sizeof(cfg->font_weight) - 1);
+      snprintf(cfg->font_weight, sizeof(cfg->font_weight), "%s", val);
     else if (strcasecmp(key, "title_size") == 0)
       cfg->title_size = atoi(val);
     else if (strcasecmp(key, "icon_letter_size") == 0)
@@ -208,12 +242,10 @@ static void apply_value(Config *cfg, const char *section, const char *key,
       if (home && home[0] != '\0') {
         snprintf(expanded_val, sizeof(expanded_val), "%s%s", home, val + 1);
       } else {
-        strncpy(expanded_val, val, sizeof(expanded_val) - 1);
-        expanded_val[sizeof(expanded_val) - 1] = '\0';
+        snprintf(expanded_val, sizeof(expanded_val), "%s", val);
       }
     } else {
-      strncpy(expanded_val, val, sizeof(expanded_val) - 1);
-      expanded_val[sizeof(expanded_val) - 1] = '\0';
+      snprintf(expanded_val, sizeof(expanded_val), "%s", val);
     }
 
     /* Update existing entry if already present (e.g. second pass in load_config_from) */
@@ -230,8 +262,8 @@ static void apply_value(Config *cfg, const char *section, const char *key,
       snprintf(entry->wm_class, sizeof(entry->wm_class), "%s", key);
       snprintf(entry->icon_target, sizeof(entry->icon_target), "%s",
                expanded_val);
-      LOG("Custom icon mapping: '%s' -> '%s'", entry->wm_class,
-          entry->icon_target);
+      VLOG("Custom icon mapping: '%s' -> '%s'", entry->wm_class,
+           entry->icon_target);
     } else {
       LOG("Warning: MAX_CUSTOM_ICONS (%d) reached, ignoring '%s'",
           MAX_CUSTOM_ICONS, key);
@@ -241,12 +273,13 @@ static void apply_value(Config *cfg, const char *section, const char *key,
 
 /* --- Parse an INI file --- */
 static int parse_ini_file(const char *path, Config *cfg, char *theme_name_out,
-                          size_t theme_name_size) {
+                          size_t theme_name_size, bool log_load) {
   FILE *f = fopen(path, "r");
   if (!f)
     return -1;
 
-  LOG("Loading: %s", path);
+  if (log_load)
+    LOG("Loading: %s", path);
   char line[512];
   char current_section[64] = "general";
 
@@ -260,7 +293,7 @@ static int parse_ini_file(const char *path, Config *cfg, char *theme_name_out,
       char *end = strchr(start, ']');
       if (end) {
         *end = '\0';
-        strncpy(current_section, start + 1, sizeof(current_section) - 1);
+        snprintf(current_section, sizeof(current_section), "%s", start + 1);
       }
       continue;
     }
@@ -276,8 +309,7 @@ static int parse_ini_file(const char *path, Config *cfg, char *theme_name_out,
       if (strcasecmp(current_section, "theme") == 0 &&
           strcasecmp(key, "name") == 0) {
         if (theme_name_out && theme_name_size > 0) {
-          strncpy(theme_name_out, val, theme_name_size - 1);
-          theme_name_out[theme_name_size - 1] = '\0';
+          snprintf(theme_name_out, theme_name_size, "%s", val);
         }
         continue; /* Don't apply theme name as a color */
       }
@@ -315,7 +347,7 @@ static int load_theme(const char *theme_name, Config *cfg) {
 
     if (access(path, R_OK) == 0) {
       LOG("Loading theme: %s", path);
-      return parse_ini_file(path, cfg, NULL, 0);
+      return parse_ini_file(path, cfg, NULL, 0, false);
     }
   }
 
@@ -351,8 +383,7 @@ static int mkdir_recursive(const char *path, mode_t mode) {
 static void create_default_config(const char *path) {
   /* Create parent directories if needed */
   char dir_path[1024];
-  strncpy(dir_path, path, sizeof(dir_path) - 1);
-  dir_path[sizeof(dir_path) - 1] = '\0';
+  snprintf(dir_path, sizeof(dir_path), "%s", path);
 
   /* Find last slash to get directory */
   char *last_slash = strrchr(dir_path, '/');
@@ -404,38 +435,44 @@ Config *load_config_from(const char *path) {
 
   if (use_default_search) {
     const char *home = getenv("HOME");
-    if (!home)
+    if (!home) {
+      validate_config(cfg);
       return cfg;
+    }
     snprintf(config_path, sizeof(config_path),
              "%s/.config/snappy-switcher/config.ini", home);
     path = config_path;
   } else {
-    strncpy(config_path, path, sizeof(config_path) - 1);
-    config_path[sizeof(config_path) - 1] = '\0';
+    snprintf(config_path, sizeof(config_path), "%s", path);
   }
+
+  const char *effective_path = path;
 
   /* First Pass: Read config and extract theme name */
   char theme_name[256] = "";
-  if (parse_ini_file(path, cfg, theme_name, sizeof(theme_name)) < 0) {
+  if (parse_ini_file(path, cfg, theme_name, sizeof(theme_name), true) < 0) {
     if (use_default_search) {
       /* Try system config */
       if (parse_ini_file("/etc/xdg/snappy-switcher/config.ini", cfg, theme_name,
-                         sizeof(theme_name)) < 0) {
+                         sizeof(theme_name), true) == 0) {
+        effective_path = "/etc/xdg/snappy-switcher/config.ini";
+      } else {
         create_default_config(config_path);
-        strncpy(theme_name, "snappy-slate.ini", sizeof(theme_name) - 1);
+        snprintf(theme_name, sizeof(theme_name), "%s", "snappy-slate.ini");
         LOG("Using defaults with snappy-slate theme");
       }
     } else {
       LOG("Config file not found: %s (using defaults)", path);
-      strncpy(theme_name, "snappy-slate.ini", sizeof(theme_name) - 1);
+      snprintf(theme_name, sizeof(theme_name), "%s", "snappy-slate.ini");
     }
   }
 
   if (theme_name[0] != '\0')
     load_theme(theme_name, cfg);
 
-  parse_ini_file(path, cfg, NULL, 0);
+  parse_ini_file(effective_path, cfg, NULL, 0, false);
 
+  validate_config(cfg);
   return cfg;
 }
 
@@ -446,6 +483,7 @@ Config *get_default_config(void) {
   if (cfg) {
     memset(cfg, 0, sizeof(Config));
     set_defaults(cfg);
+    validate_config(cfg);
   }
   return cfg;
 }

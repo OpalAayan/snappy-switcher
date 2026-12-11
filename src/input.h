@@ -29,6 +29,9 @@ void input_set_toggle_mode(bool enabled);
 /* Reset modifier state (call when switcher shows to avoid stale detection) */
 void input_reset_alt_state(void);
 
+/* Enable or disable active input handling based on switcher visibility */
+void input_set_visible(bool is_visible);
+
 /* Get keyboard listener for Wayland seat */
 const struct wl_keyboard_listener *get_keyboard_listener(void);
 

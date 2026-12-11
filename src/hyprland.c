@@ -5,23 +5,35 @@
 
 #include "hyprland.h"
 #include "config.h"
+#include "log.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <json-c/json.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <time.h>
 
-#define LOG(fmt, ...) fprintf(stderr, "[Hyprland] " fmt "\n", ##__VA_ARGS__)
+#define LOG(fmt, ...) SNAPPY_LOG("Hyprland", fmt, ##__VA_ARGS__)
+#define VLOG(fmt, ...) SNAPPY_VLOG("Hyprland", fmt, ##__VA_ARGS__)
 #define BUFFER_SIZE 65536
 #define INITIAL_CAPACITY 32
 
 /* Cached dispatch syntax flag: true = Lua (v0.55+ with hyprland.lua),
  * false = legacy hyprlang (pre-0.55 or 0.55 with hyprland.conf). */
 static bool use_lua_dispatch = false;
+
+static const volatile sig_atomic_t *abort_flag = NULL;
+
+void hyprland_set_abort_flag(const volatile sig_atomic_t *flag) {
+  abort_flag = flag;
+}
+
+static bool is_aborted(void) { return abort_flag && *abort_flag != 0; }
 
 static char *get_socket_path(void);
 static char *hyprland_request(const char *cmd);
@@ -30,10 +42,9 @@ static char *hyprland_request(const char *cmd);
  * Probe Hyprland IPC to determine the correct dispatch syntax.
  *
  * Strategy:
- *   1. Request "version" — parse major.minor to check for >= 0.55.
- *   2. If >= 0.55, request "systeminfo" and look for "configProvider: lua".
- *      If the user is on 0.55 but still using hyprland.conf, the provider
- *      will be "hyprlang" and we must keep using legacy dispatch syntax.
+ *   1. Request "j/status" (Hyprland 0.57+) — returns JSON with "configProvider".
+ *   2. Fallback (Hyprland <= 0.56): request "j/version" — parse major.minor to
+ *      check for >= 0.55, then request "systeminfo" and check "configProvider: lua".
  *
  * This runs once during backend init; the result is cached in
  * `use_lua_dispatch`.
@@ -41,35 +52,75 @@ static char *hyprland_request(const char *cmd);
 static void detect_dispatch_syntax(void) {
   use_lua_dispatch = false;
 
-  /* Step 1: Check Hyprland version */
-  char *ver_resp = hyprland_request("version");
+  /* Fast path (Hyprland 0.57+): j/status returns configProvider directly */
+  char *status_resp = hyprland_request("j/status");
+  if (status_resp && !strstr(status_resp, "unknown request")) {
+    struct json_object *root = json_tokener_parse(status_resp);
+    if (root && json_object_is_type(root, json_type_object)) {
+      struct json_object *prov_obj = NULL;
+      const char *provider = NULL;
+      if (json_object_object_get_ex(root, "configProvider", &prov_obj) && prov_obj)
+        provider = json_object_get_string(prov_obj);
+      use_lua_dispatch = (provider && strcmp(provider, "lua") == 0);
+      VLOG("Detected configProvider '%s' via j/status (%s dispatch)",
+           provider ? provider : "unknown", use_lua_dispatch ? "Lua" : "legacy");
+      json_object_put(root);
+    } else {
+      if (root)
+        json_object_put(root);
+      LOG("Failed to parse j/status JSON, defaulting to legacy dispatch");
+    }
+    free(status_resp);
+    return;
+  }
+  free(status_resp);
+
+  /* Fallback (Hyprland <= 0.56): Check Hyprland version via j/version */
+  char *ver_resp = hyprland_request("j/version");
   if (!ver_resp) {
-    LOG("Failed to query Hyprland version, defaulting to legacy dispatch");
+    LOG("Failed to query Hyprland j/version, defaulting to legacy dispatch");
     return;
   }
 
-  int major = -1, minor = -1;
-  /* The version response contains a line like "Version: v0.XX.Y" or similar.
-   * We scan for the first occurrence of "v<digits>.<digits>". */
-  const char *v = strstr(ver_resp, "v");
-  while (v) {
-    if (sscanf(v, "v%d.%d", &major, &minor) == 2)
-      break;
-    v = strstr(v + 1, "v");
+  struct json_object *ver_root = json_tokener_parse(ver_resp);
+  free(ver_resp);
+  if (!ver_root || !json_object_is_type(ver_root, json_type_object)) {
+    if (ver_root)
+      json_object_put(ver_root);
+    LOG("Could not parse Hyprland j/version JSON, defaulting to legacy dispatch");
+    return;
   }
 
-  free(ver_resp);
+  struct json_object *ver_obj = NULL;
+  const char *ver_str = NULL;
+  if (json_object_object_get_ex(ver_root, "version", &ver_obj) && ver_obj)
+    ver_str = json_object_get_string(ver_obj);
+  if ((!ver_str || !*ver_str) &&
+      json_object_object_get_ex(ver_root, "tag", &ver_obj) && ver_obj)
+    ver_str = json_object_get_string(ver_obj);
 
-  if (major < 0 || minor < 0) {
+  int major = -1, minor = -1;
+  bool parsed = false;
+  if (ver_str) {
+    const char *s = ver_str;
+    if (*s == 'v' || *s == 'V')
+      s++;
+    if (sscanf(s, "%d.%d", &major, &minor) == 2 && major >= 0 && minor >= 0)
+      parsed = true;
+  }
+
+  json_object_put(ver_root);
+
+  if (!parsed) {
     LOG("Could not parse Hyprland version, defaulting to legacy dispatch");
     return;
   }
 
-  LOG("Detected Hyprland version: v%d.%d", major, minor);
+  VLOG("Detected Hyprland version: v%d.%d", major, minor);
 
   /* Pre-0.55 — always legacy */
   if (major == 0 && minor < 55) {
-    LOG("Version < 0.55, using legacy dispatch syntax");
+    VLOG("Version < 0.55, using legacy dispatch syntax");
     return;
   }
 
@@ -80,11 +131,11 @@ static void detect_dispatch_syntax(void) {
     return;
   }
 
-  if (strstr(info_resp, "configProvider: lua")) {
+  if (strstr(info_resp, "configProvider: lua") != NULL) {
     use_lua_dispatch = true;
-    LOG("Config provider is Lua, using Lua dispatch syntax");
+    VLOG("Config provider is Lua, using Lua dispatch syntax");
   } else {
-    LOG("Config provider is not Lua (likely hyprlang), using legacy dispatch");
+    VLOG("Config provider is not Lua (likely hyprlang), using legacy dispatch");
   }
 
   free(info_resp);
@@ -120,14 +171,11 @@ const char *hyprland_get_name(void) { return "hyprland"; }
 
 /* --- Memory Management --- */
 void app_state_init(AppState *state) {
-  state->windows = NULL;
-  state->count = 0;
-  state->capacity = 0;
-  state->selected_index = 0;
+  if (!state)
+    return;
+  memset(state, 0, sizeof(*state));
   state->width = 200; /* Default safe size */
   state->height = 100;
-  state->error_message = NULL;
-  state->filter_workspace = false;
 }
 
 void window_info_free(WindowInfo *info) {
@@ -156,16 +204,7 @@ void app_state_free(AppState *state) {
   }
 }
 
-static char *safe_strdup(const char *str) {
-  char *dup = strdup(str ? str : "");
-  if (!dup) {
-    /* OOM fallback: return empty string from static storage.
-     * Callers must tolerate this — all current callers do. */
-    static char empty[] = "";
-    return empty;
-  }
-  return dup;
-}
+static char *safe_strdup(const char *str) { return strdup(str ? str : ""); }
 
 int app_state_add(AppState *state, WindowInfo *info) {
   if (state->count >= state->capacity) {
@@ -228,9 +267,19 @@ static char *get_socket_path(void) {
 }
 
 static char *hyprland_request(const char *cmd) {
+  if (!cmd || is_aborted())
+    return NULL;
+
   char *path = get_socket_path();
   if (!path)
     return NULL;
+
+  struct sockaddr_un addr = {0};
+  if (strlen(path) >= sizeof(addr.sun_path)) {
+    LOG("Hyprland socket path too long (%zu bytes)", strlen(path));
+    free(path);
+    return NULL;
+  }
 
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) {
@@ -238,12 +287,27 @@ static char *hyprland_request(const char *cmd) {
     return NULL;
   }
 
-  struct sockaddr_un addr = {0};
+  if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
+    LOG("Failed to set FD_CLOEXEC on IPC socket: %s", strerror(errno));
+
+  struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
+    LOG("Failed to set SO_RCVTIMEO on IPC socket: %s", strerror(errno));
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
+    LOG("Failed to set SO_SNDTIMEO on IPC socket: %s", strerror(errno));
+
   addr.sun_family = AF_UNIX;
-  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
   free(path);
 
+  if (is_aborted()) {
+    close(fd);
+    return NULL;
+  }
+
   if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    if (!is_aborted())
+      LOG("IPC connect failed: %s", strerror(errno));
     close(fd);
     return NULL;
   }
@@ -252,9 +316,13 @@ static char *hyprland_request(const char *cmd) {
   size_t cmd_len = strlen(cmd);
   size_t written_total = 0;
   while (written_total < cmd_len) {
+    if (is_aborted()) {
+      close(fd);
+      return NULL;
+    }
     ssize_t w = write(fd, cmd + written_total, cmd_len - written_total);
-    if (w < 0) {
-      if (errno == EINTR)
+    if (w <= 0) {
+      if (w < 0 && errno == EINTR && !is_aborted())
         continue;
       close(fd);
       return NULL;
@@ -273,9 +341,9 @@ static char *hyprland_request(const char *cmd) {
 
   while ((n = read(fd, resp + total, capacity - total - 1)) != 0) {
     if (n < 0) {
-      if (errno == EINTR)
+      if (errno == EINTR && !is_aborted())
         continue;
-      /* Real error */
+      /* Real error, timeout, or aborted */
       free(resp);
       close(fd);
       return NULL;
@@ -299,37 +367,67 @@ static char *hyprland_request(const char *cmd) {
 
 /* --- Active Workspace Query --- */
 
-/* Sentinel: no filtering (all workspaces) */
-#define WS_FILTER_NONE -999
+typedef struct {
+  bool valid;
+  bool has_id;
+  int id;
+  char name[256];
+  char address[256];
+} ActiveWorkspace;
 
 /*
- * Query Hyprland for the currently focused workspace ID.
- * Returns the integer workspace ID, or WS_FILTER_NONE on failure.
+ * Query Hyprland for the currently focused workspace.
+ * Populates out->valid = true if at least one identifier (id, name, address)
+ * was retrieved.
  */
-static int get_active_workspace_id(void) {
+static void get_active_workspace(ActiveWorkspace *out) {
+  memset(out, 0, sizeof(*out));
+
   char *json_str = hyprland_request("j/activeworkspace");
   if (!json_str) {
     LOG("Failed to query active workspace");
-    return WS_FILTER_NONE;
+    return;
   }
 
   struct json_object *root = json_tokener_parse(json_str);
   free(json_str);
 
-  if (!root) {
+  if (!root || !json_object_is_type(root, json_type_object)) {
+    if (root)
+      json_object_put(root);
     LOG("Failed to parse active workspace JSON");
-    return WS_FILTER_NONE;
+    return;
   }
 
-  struct json_object *id_obj;
-  int ws_id = WS_FILTER_NONE;
-  if (json_object_object_get_ex(root, "id", &id_obj)) {
-    ws_id = json_object_get_int(id_obj);
-    LOG("Active workspace: %d", ws_id);
+  struct json_object *id_obj = NULL, *name_obj = NULL, *addr_obj = NULL;
+  if (json_object_object_get_ex(root, "id", &id_obj) && id_obj &&
+      !json_object_is_type(id_obj, json_type_null)) {
+    out->has_id = true;
+    out->id = json_object_get_int(id_obj);
+  }
+  if (json_object_object_get_ex(root, "name", &name_obj) && name_obj) {
+    const char *s = json_object_get_string(name_obj);
+    if (s && *s)
+      snprintf(out->name, sizeof(out->name), "%s", s);
+  }
+  if (json_object_object_get_ex(root, "address", &addr_obj) && addr_obj) {
+    const char *s = json_object_get_string(addr_obj);
+    if (s && *s)
+      snprintf(out->address, sizeof(out->address), "%s", s);
+  }
+
+  out->valid = (out->has_id || out->name[0] != '\0' || out->address[0] != '\0');
+  if (out->valid) {
+    if (out->has_id) {
+      VLOG("Active workspace: id=%d, name='%s', address='%s'", out->id,
+           out->name, out->address);
+    } else {
+      VLOG("Active workspace: id=(none), name='%s', address='%s'", out->name,
+           out->address);
+    }
   }
 
   json_object_put(root);
-  return ws_id;
 }
 
 /* --- JSON Parsing --- */
@@ -337,14 +435,14 @@ static int get_active_workspace_id(void) {
 /*
  * Parse the Hyprland client list JSON into AppState.
  *
- * target_ws:       if != WS_FILTER_NONE, only include windows whose
- *                  workspace.id matches this value.
+ * target_ws:       if non-NULL and target_ws->valid, only include windows
+ *                  matching this workspace (by address, name, or id).
  * ignore_pinned:   skip pinned (always-on-top, all-workspace) windows.
- * ignore_special:  skip windows on special (scratchpad) workspaces
- *                  (workspace id < 0).
+ * ignore_special:  skip windows on special (scratchpad) workspaces.
  */
-static int parse_clients(const char *json_str, AppState *state, int target_ws,
-                         bool ignore_pinned, bool ignore_special) {
+static int parse_clients(const char *json_str, AppState *state,
+                         const ActiveWorkspace *target_ws, bool ignore_pinned,
+                         bool ignore_special) {
   struct json_object *root = json_tokener_parse(json_str);
   if (!root || !json_object_is_type(root, json_type_array)) {
     if (root)
@@ -356,37 +454,72 @@ static int parse_clients(const char *json_str, AppState *state, int target_ws,
   for (size_t i = 0; i < len; i++) {
     struct json_object *obj = json_object_array_get_idx(root, i);
     struct json_object *ws_obj = NULL, *ws_id = NULL, *ws_name = NULL,
-                       *addr = NULL, *title = NULL, *cls = NULL,
-                       *focus = NULL, *floating = NULL, *pinned = NULL;
+                       *ws_type = NULL, *ws_addr = NULL, *addr = NULL,
+                       *title = NULL, *cls = NULL, *focus = NULL,
+                       *floating = NULL, *pinned = NULL;
 
-    if (!json_object_object_get_ex(obj, "workspace", &ws_obj))
+    if (!json_object_object_get_ex(obj, "workspace", &ws_obj) || !ws_obj ||
+        !json_object_is_type(ws_obj, json_type_object))
       continue;
 
-    json_object_object_get_ex(ws_obj, "name", &ws_name);
-    const char *ws_name_str = ws_name ? json_object_get_string(ws_name) : "";
-
-    int wid;
-    if (json_object_object_get_ex(ws_obj, "id", &ws_id)) {
-      wid = json_object_get_int(ws_id);
-    } else if (ws_name_str && *ws_name_str) {
-      /* Hyprland 0.57+ omits "id" for non-numbered workspaces (both
-       * special workspaces like "special:special" / "special:term" and
-       * named workspaces like "music"). Assign -1 so ignore_special and
-       * downstream badge formatting handle them identically to pre-0.57. */
-      wid = -1;
-    } else {
-      continue;
+    const char *ws_name_str = "";
+    if (json_object_object_get_ex(ws_obj, "name", &ws_name) && ws_name) {
+      const char *s = json_object_get_string(ws_name);
+      if (s)
+        ws_name_str = s;
     }
 
-    /* Skip special and named workspaces (negative IDs) when configured.
-     * Pre-0.57 Hyprland assigns id < 0 to special and named workspaces;
-     * 0.57+ omits "id" for them (mapped to wid = -1 above). */
-    if (ignore_special && wid < 0)
+    const char *ws_type_str = "";
+    if (json_object_object_get_ex(ws_obj, "type", &ws_type) && ws_type) {
+      const char *s = json_object_get_string(ws_type);
+      if (s)
+        ws_type_str = s;
+    }
+
+    const char *ws_addr_str = "";
+    if (json_object_object_get_ex(ws_obj, "address", &ws_addr) && ws_addr) {
+      const char *s = json_object_get_string(ws_addr);
+      if (s)
+        ws_addr_str = s;
+    }
+
+    bool has_ws_id = false;
+    if (json_object_object_get_ex(ws_obj, "id", &ws_id) && ws_id &&
+        !json_object_is_type(ws_id, json_type_null)) {
+      has_ws_id = true;
+    }
+
+    int wid = has_ws_id ? json_object_get_int(ws_id) : -1;
+    if (!has_ws_id && (!ws_name_str || !*ws_name_str))
+      continue;
+
+    bool is_special = false;
+    if (ws_type_str && *ws_type_str) {
+      is_special = (strcmp(ws_type_str, "special") == 0);
+    } else if (ws_name_str && strncmp(ws_name_str, "special:", 8) == 0) {
+      is_special = true;
+    } else if (has_ws_id && wid < 0 && (!ws_name_str || !*ws_name_str)) {
+      is_special = true;
+    }
+
+    /* Skip special (scratchpad) workspaces when configured without hiding
+     * regular named workspaces. */
+    if (ignore_special && is_special)
       continue;
 
     /* Workspace filter: skip windows not on the target workspace */
-    if (target_ws != WS_FILTER_NONE && wid != target_ws)
-      continue;
+    if (target_ws && target_ws->valid) {
+      bool match = false;
+      if (ws_addr_str && *ws_addr_str && target_ws->address[0]) {
+        match = (strcmp(ws_addr_str, target_ws->address) == 0);
+      } else if (ws_name_str && *ws_name_str && target_ws->name[0]) {
+        match = (strcmp(ws_name_str, target_ws->name) == 0);
+      } else if (has_ws_id && target_ws->has_id) {
+        match = (wid == target_ws->id);
+      }
+      if (!match)
+        continue;
+    }
 
     json_object_object_get_ex(obj, "address", &addr);
     json_object_object_get_ex(obj, "title", &title);
@@ -402,19 +535,33 @@ static int parse_clients(const char *json_str, AppState *state, int target_ws,
     if (ignore_pinned && is_pinned)
       continue;
 
-    WindowInfo info;
-    info.address = safe_strdup(json_object_get_string(addr));
-    info.title = safe_strdup(json_object_get_string(title));
-    info.class_name = safe_strdup(json_object_get_string(cls));
-    info.workspace_id = wid;
+    WindowInfo info = {0};
+    const char *addr_str = addr ? json_object_get_string(addr) : "";
+    const char *title_str = title ? json_object_get_string(title) : "";
+    const char *cls_str = cls ? json_object_get_string(cls) : "";
+
+    info.address = safe_strdup(addr_str);
+    info.title = safe_strdup(title_str);
+    info.class_name = safe_strdup(cls_str);
     info.workspace_name = safe_strdup(ws_name_str);
+    if (!info.address || !info.title || !info.class_name || !info.workspace_name) {
+      window_info_free(&info);
+      LOG("Out of memory while parsing clients");
+      break;
+    }
+
+    info.workspace_id = wid;
     info.focus_history_id = focus ? json_object_get_int(focus) : 9999;
     info.is_active = (info.focus_history_id == 0);
     info.is_floating = floating ? json_object_get_boolean(floating) : false;
     info.is_pinned = is_pinned;
     info.group_count = 1;
 
-    app_state_add(state, &info);
+    if (app_state_add(state, &info) < 0) {
+      window_info_free(&info);
+      LOG("Failed to add window (OOM)");
+      break;
+    }
   }
 
   json_object_put(root);
@@ -435,24 +582,15 @@ static void aggregate_context(AppState *state) {
   for (int i = 0; i < count; i++) {
     WindowInfo *win = &state->windows[i];
 
-    if (win->is_floating) {
-      out[out_count].address = safe_strdup(win->address);
-      out[out_count].title = safe_strdup(win->title);
-      out[out_count].class_name = safe_strdup(win->class_name);
-      out[out_count].workspace_id = win->workspace_id;
-      out[out_count].workspace_name = safe_strdup(win->workspace_name);
-      out[out_count].focus_history_id = win->focus_history_id;
-      out[out_count].is_active = win->is_active;
-      out[out_count].is_floating = true;
-      out[out_count].is_pinned = win->is_pinned;
-      out[out_count].group_count = 1;
-      out_count++;
-    } else {
+    if (!win->is_floating) {
       int found = -1;
+      const char *win_ws = win->workspace_name ? win->workspace_name : "";
+      const char *win_cls = win->class_name ? win->class_name : "";
       for (int j = 0; j < out_count; j++) {
+        const char *out_ws = out[j].workspace_name ? out[j].workspace_name : "";
+        const char *out_cls = out[j].class_name ? out[j].class_name : "";
         if (!out[j].is_floating && out[j].workspace_id == win->workspace_id &&
-            strcmp(out[j].workspace_name, win->workspace_name) == 0 &&
-            strcmp(out[j].class_name, win->class_name) == 0) {
+            strcmp(out_ws, win_ws) == 0 && strcmp(out_cls, win_cls) == 0) {
           found = j;
           break;
         }
@@ -460,20 +598,30 @@ static void aggregate_context(AppState *state) {
 
       if (found >= 0) {
         out[found].group_count++;
-      } else {
-        out[out_count].address = safe_strdup(win->address);
-        out[out_count].title = safe_strdup(win->title);
-        out[out_count].class_name = safe_strdup(win->class_name);
-        out[out_count].workspace_id = win->workspace_id;
-        out[out_count].workspace_name = safe_strdup(win->workspace_name);
-        out[out_count].focus_history_id = win->focus_history_id;
-        out[out_count].is_active = win->is_active;
-        out[out_count].is_floating = false;
-        out[out_count].is_pinned = win->is_pinned;
-        out[out_count].group_count = 1;
-        out_count++;
+        continue;
       }
     }
+
+    WindowInfo *dst = &out[out_count];
+    memset(dst, 0, sizeof(*dst));
+    dst->address = safe_strdup(win->address);
+    dst->title = safe_strdup(win->title);
+    dst->class_name = safe_strdup(win->class_name);
+    dst->workspace_name = safe_strdup(win->workspace_name);
+    if (!dst->address || !dst->title || !dst->class_name || !dst->workspace_name) {
+      LOG("Out of memory while aggregating context windows");
+      for (int k = 0; k <= out_count; k++)
+        window_info_free(&out[k]);
+      free(out);
+      return;
+    }
+    dst->workspace_id = win->workspace_id;
+    dst->focus_history_id = win->focus_history_id;
+    dst->is_active = win->is_active;
+    dst->is_floating = win->is_floating;
+    dst->is_pinned = win->is_pinned;
+    dst->group_count = 1;
+    out_count++;
   }
 
   for (int i = 0; i < count; i++)
@@ -491,10 +639,10 @@ int update_window_list(AppState *state, Config *cfg, bool is_linear) {
     return -1;
 
   /* Determine workspace filter target */
-  int target_ws = WS_FILTER_NONE;
+  ActiveWorkspace target_ws = {0};
   if (state->filter_workspace) {
-    target_ws = get_active_workspace_id();
-    if (target_ws == WS_FILTER_NONE)
+    get_active_workspace(&target_ws);
+    if (!target_ws.valid)
       LOG("Workspace filter requested but query failed — showing all windows");
   }
 
@@ -502,8 +650,8 @@ int update_window_list(AppState *state, Config *cfg, bool is_linear) {
   if (!json)
     return -1;
 
-  if (parse_clients(json, state, target_ws, cfg ? cfg->ignore_pinned : false,
-                     cfg ? cfg->ignore_special : false) < 0) {
+  if (parse_clients(json, state, &target_ws, cfg ? cfg->ignore_pinned : false,
+                    cfg ? cfg->ignore_special : false) < 0) {
     free(json);
     return -1;
   }
@@ -512,7 +660,7 @@ int update_window_list(AppState *state, Config *cfg, bool is_linear) {
   if (state->count > 1) {
     if (is_linear) {
       qsort(state->windows, state->count, sizeof(WindowInfo), compare_linear);
-      LOG("Sorted %d windows in linear order (workspace/address)", state->count);
+      VLOG("Sorted %d windows in linear order (workspace/address)", state->count);
     } else {
       qsort(state->windows, state->count, sizeof(WindowInfo), compare_mru);
     }
@@ -526,30 +674,33 @@ int update_window_list(AppState *state, Config *cfg, bool is_linear) {
 }
 
 void switch_to_window(const char *address) {
-  if (!address)
+  if (!address || !*address)
     return;
 
-  char cmd1[256];
-  char cmd2[256];
-
   if (use_lua_dispatch) {
-    /* 1. Target the specific window */
-    snprintf(cmd1, sizeof(cmd1), "dispatch hl.dsp.focus({ window = \"address:%s\" })", address);
-    /* 2. Pop it to the front if it's floating (ignored if tiled) */
-    snprintf(cmd2, sizeof(cmd2), "dispatch hl.dsp.window.alter_zorder({ mode = \"top\" })");
+    char batch_cmd[512];
+    int n = snprintf(
+        batch_cmd, sizeof(batch_cmd),
+        "[[BATCH]]dispatch hl.dsp.focus({ window = \"address:%s\" }) ; "
+        "dispatch hl.dsp.window.alter_zorder({ mode = \"top\", window = \"address:%s\" })",
+        address, address);
+    if (n < 0 || (size_t)n >= sizeof(batch_cmd)) {
+      LOG("Lua batch dispatch command truncated for address '%s'", address);
+      return;
+    }
 
-    /* Fire both dispatches */
-    char *resp1 = hyprland_request(cmd1);
-    if (resp1) free(resp1);
+    char *resp = hyprland_request(batch_cmd);
+    if (!resp) {
+      LOG("Lua batch dispatch failed for address '%s'", address);
+      return;
+    }
 
-    char *resp2 = hyprland_request(cmd2);
-    if (resp2) free(resp2);
-
-    /* 3. Sledgehammer focus to break the layer-shell trap */
-    char cmd3[256];
-    snprintf(cmd3, sizeof(cmd3), "dispatch hl.dsp.focus({ window = \"activewindow\" })");
-    char *resp3 = hyprland_request(cmd3);
-    if (resp3) free(resp3);
+    if (strcmp(resp, "ok\n\n\nok") != 0 && strcmp(resp, "ok") != 0) {
+      LOG("Unexpected Lua batch dispatch response for '%s': %s", address, resp);
+    } else {
+      VLOG("Switched to window '%s' via Lua batch dispatch", address);
+    }
+    free(resp);
   } else {
     /* Legacy Fallback (hyprlang / pre-0.55)
      *
@@ -563,11 +714,27 @@ void switch_to_window(const char *address) {
      * window, which undoes Step 1.  The layer-shell focus trap is already
      * broken by the explicit focuswindow dispatch since the panel surface
      * is destroyed before this function is called. */
-    snprintf(cmd1, sizeof(cmd1), "dispatch focuswindow address:%s", address);
-    snprintf(cmd2, sizeof(cmd2), "dispatch alterzorder top");
+    char cmd1[256];
+    char cmd2[256];
+    int n1 = snprintf(cmd1, sizeof(cmd1), "dispatch focuswindow address:%s", address);
+    int n2 = snprintf(cmd2, sizeof(cmd2), "dispatch alterzorder top");
+    if (n1 < 0 || (size_t)n1 >= sizeof(cmd1) ||
+        n2 < 0 || (size_t)n2 >= sizeof(cmd2)) {
+      LOG("Legacy dispatch command truncated for address '%s'", address);
+      return;
+    }
 
+    bool ok1 = false;
     char *resp1 = hyprland_request(cmd1);
-    if (resp1) free(resp1);
+    if (!resp1) {
+      LOG("Legacy focuswindow dispatch failed for address '%s'", address);
+    } else {
+      if (strcmp(resp1, "ok") != 0)
+        LOG("Unexpected focuswindow response for '%s': %s", address, resp1);
+      else
+        ok1 = true;
+      free(resp1);
+    }
 
     /* 5 ms settle time: Hyprland's synchronous IPC processes one
      * connection at a time, but the compositor's internal focus-tree
@@ -580,6 +747,14 @@ void switch_to_window(const char *address) {
     }
 
     char *resp2 = hyprland_request(cmd2);
-    if (resp2) free(resp2);
+    if (!resp2) {
+      LOG("Legacy alterzorder dispatch failed for address '%s'", address);
+    } else {
+      if (strcmp(resp2, "ok") != 0)
+        LOG("Unexpected alterzorder response for '%s': %s", address, resp2);
+      else if (ok1)
+        VLOG("Switched to window '%s' via legacy dispatch", address);
+      free(resp2);
+    }
   }
 }

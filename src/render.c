@@ -4,9 +4,12 @@
 #include "render.h"
 #include "config.h"
 #include "icons.h"
+#include "log.h"
 #include <cairo/cairo.h>
 #include <ctype.h>
 #include <fcntl.h>
+#include <glib.h>
+#include <limits.h>
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <stdio.h>
@@ -20,7 +23,8 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define LOG(fmt, ...) fprintf(stderr, "[Render] " fmt "\n", ##__VA_ARGS__)
+#define LOG(fmt, ...) SNAPPY_LOG("Render", fmt, ##__VA_ARGS__)
+#define VLOG(fmt, ...) SNAPPY_VLOG("Render", fmt, ##__VA_ARGS__)
 
 static Config *cfg = NULL;
 
@@ -60,14 +64,48 @@ static int create_shm_file(off_t size) {
 
 static unsigned int hash_string(const char *str) {
   unsigned int hash = 5381;
+  if (!str)
+    return hash;
   int c;
-  while ((c = *str++))
-    hash = ((hash << 5) + hash) + c;
+  while ((c = (unsigned char)*str++))
+    hash = ((hash << 5) + hash) + (unsigned int)c;
   return hash;
+}
+
+/* Extract the first Unicode glyph from str and uppercase it into out (NUL-terminated).
+ * Falls back to "?" on NULL, empty, or invalid UTF-8 input. */
+static void extract_first_glyph(const char *str, char out[8]) {
+  if (!str || str[0] == '\0') {
+    out[0] = '?';
+    out[1] = '\0';
+    return;
+  }
+  unsigned char c0 = (unsigned char)str[0];
+  if (c0 < 0x80) {
+    out[0] = (char)toupper(c0);
+    out[1] = '\0';
+    return;
+  }
+  gunichar uc = g_utf8_get_char_validated(str, -1);
+  if (uc == (gunichar)-1 || uc == (gunichar)-2 || uc == 0) {
+    out[0] = '?';
+    out[1] = '\0';
+    return;
+  }
+  uc = g_unichar_toupper(uc);
+  gint len = g_unichar_to_utf8(uc, out);
+  if (len <= 0 || len >= 8) {
+    out[0] = '?';
+    out[1] = '\0';
+    return;
+  }
+  out[len] = '\0';
 }
 
 /* Helper to start Pango layout with config font */
 static PangoLayout *create_layout(cairo_t *cr, int size) {
+  if (size <= 0)
+    size = 1;
   PangoLayout *layout = pango_cairo_create_layout(cr);
   PangoFontDescription *desc = pango_font_description_new();
 
@@ -90,6 +128,8 @@ static void draw_rounded_rect(cairo_t *cr, double x, double y, double w,
                               double h, double r) {
   cairo_new_path(cr); /* Critical: reset path */
 
+  if (r < 0)
+    r = 0;
   if (r > w / 2)
     r = w / 2;
   if (r > h / 2)
@@ -117,7 +157,8 @@ static void draw_letter_icon(cairo_t *cr, const char *cls, double cx, double cy,
   cairo_fill(cr);
 
   /* Letter */
-  char letter[2] = {cls && cls[0] ? toupper(cls[0]) : '?', 0};
+  char letter[8];
+  extract_first_glyph(cls, letter);
   PangoLayout *layout = create_layout(cr, letter_size);
   pango_layout_set_text(layout, letter, -1);
 
@@ -133,8 +174,9 @@ static void draw_letter_icon(cairo_t *cr, const char *cls, double cx, double cy,
 }
 
 static void draw_icon(cairo_t *cr, const char *cls, double cx, double cy) {
-  int size = cfg ? cfg->icon_size : 64;
-  int radius = cfg ? cfg->icon_radius : 12;
+  int size = (cfg && cfg->icon_size > 0) ? cfg->icon_size : 64;
+  int radius = (cfg && cfg->icon_radius >= 0) ? cfg->icon_radius : 12;
+  int letter_size = (cfg && cfg->icon_letter_size > 0) ? cfg->icon_letter_size : 28;
 
   cairo_save(cr);
 
@@ -152,8 +194,7 @@ static void draw_icon(cairo_t *cr, const char *cls, double cx, double cy) {
     if (icon)
       cairo_surface_destroy(icon);
     if (!cfg || cfg->show_letter_fallback) {
-      draw_letter_icon(cr, cls, cx, cy, size, radius,
-                       cfg ? cfg->icon_letter_size : 28);
+      draw_letter_icon(cr, cls, cx, cy, size, radius, letter_size);
     }
   }
 
@@ -220,7 +261,7 @@ static int letter_tracker_assign(LetterTracker *lt, const char *name) {
   }
 
   /* New name — grab the next index for this starting letter */
-  int key = toupper((unsigned char)name[0]);
+  int key = ((unsigned char)name[0] < 0x80) ? toupper((unsigned char)name[0]) : 0;
   if (key < 0 || key >= 128)
     key = 0;
 
@@ -275,29 +316,30 @@ static char *format_workspace_tag(WindowInfo *win, LetterTracker *lt) {
     /* Named special workspace: use first letter of the name part,
      * routed through the same LetterTracker as regular named workspaces
      * so that e.g. "special:ffr" and "special:foo" get "[F]" / "[F:1]". */
-    char sletter = toupper((unsigned char)special_name[0]);
+    char sletter[8];
+    extract_first_glyph(special_name, sletter);
     int sidx = letter_tracker_assign(lt, special_name);
 
     if (sidx > 100)
       return strdup("Fuck you user, pick a damn name with different letters");
     if (sidx == 100) {
       char buf[32];
-      snprintf(buf, sizeof(buf), "[%c:\xe2\x88\x9e]", sletter);
+      snprintf(buf, sizeof(buf), "[%s:\xe2\x88\x9e]", sletter);
       return strdup(buf);
     }
     if (sidx == 0) {
-      char buf[16];
+      char buf[24];
       if (win->is_floating)
-        snprintf(buf, sizeof(buf), "[%c:F]", sletter);
+        snprintf(buf, sizeof(buf), "[%s:F]", sletter);
       else
-        snprintf(buf, sizeof(buf), "[%c]", sletter);
+        snprintf(buf, sizeof(buf), "[%s]", sletter);
       return strdup(buf);
     }
-    char buf[32];
+    char buf[40];
     if (win->is_floating)
-      snprintf(buf, sizeof(buf), "[%c:%d:F]", sletter, sidx);
+      snprintf(buf, sizeof(buf), "[%s:%d:F]", sletter, sidx);
     else
-      snprintf(buf, sizeof(buf), "[%c:%d]", sletter, sidx);
+      snprintf(buf, sizeof(buf), "[%s:%d]", sletter, sidx);
     return strdup(buf);
   }
 
@@ -310,7 +352,8 @@ static char *format_workspace_tag(WindowInfo *win, LetterTracker *lt) {
   }
 
   /* --- Rule 3: Named workspaces --- */
-  char letter = toupper((unsigned char)name[0]);
+  char letter[8];
+  extract_first_glyph(name, letter);
   int idx = letter_tracker_assign(lt, name);
 
   /* What if User is a stubborn ass > 101 occurrences (index > 100) */
@@ -321,26 +364,26 @@ static char *format_workspace_tag(WindowInfo *win, LetterTracker *lt) {
   /* Exactly 101st (index 100): infinity */
   if (idx == 100) {
     char buf[32];
-    snprintf(buf, sizeof(buf), "[%c:\xe2\x88\x9e]", letter); /* ∞ is UTF-8: E2 88 9E */
+    snprintf(buf, sizeof(buf), "[%s:\xe2\x88\x9e]", letter); /* ∞ is UTF-8: E2 88 9E */
     return strdup(buf);
   }
 
   /* Index 0: just the letter */
   if (idx == 0) {
-    char buf[16];
+    char buf[24];
     if (win->is_floating)
-      snprintf(buf, sizeof(buf), "[%c:F]", letter);
+      snprintf(buf, sizeof(buf), "[%s:F]", letter);
     else
-      snprintf(buf, sizeof(buf), "[%c]", letter);
+      snprintf(buf, sizeof(buf), "[%s]", letter);
     return strdup(buf);
   }
 
   /* Index 1..99: letter + index */
-  char buf[32];
+  char buf[40];
   if (win->is_floating)
-    snprintf(buf, sizeof(buf), "[%c:%d:F]", letter, idx);
+    snprintf(buf, sizeof(buf), "[%s:%d:F]", letter, idx);
   else
-    snprintf(buf, sizeof(buf), "[%c:%d]", letter, idx);
+    snprintf(buf, sizeof(buf), "[%s:%d]", letter, idx);
   return strdup(buf);
 }
 
@@ -351,13 +394,13 @@ static void draw_card(cairo_t *cr, WindowInfo *win, double x, double y,
                       bool selected) {
   cairo_save(cr);
 
-  double bg_r, bg_g, bg_b, bg_a;
-  double sel_r, sel_g, sel_b, sel_a;
-  double brd_r, brd_g, brd_b, brd_a;
-  double txt_r, txt_g, txt_b, txt_a;
-  double bnd_r, bnd_g, bnd_b, bnd_a;
-  double bdg_r, bdg_g, bdg_b, bdg_a;
-  double bdt_r, bdt_g, bdt_b, bdt_a;
+  double bg_r = 0.19, bg_g = 0.19, bg_b = 0.26, bg_a = 1.0;
+  double sel_r = 0.27, sel_g = 0.28, sel_b = 0.38, sel_a = 1.0;
+  double brd_r = 0.54, brd_g = 0.71, brd_b = 0.98, brd_a = 1.0;
+  double txt_r = 0.80, txt_g = 0.84, txt_b = 0.96, txt_a = 1.0;
+  double bnd_r = 0.15, bnd_g = 0.15, bnd_b = 0.21, bnd_a = 0.9;
+  double bdg_r = 0.27, bdg_g = 0.28, bdg_b = 0.38, bdg_a = 1.0;
+  double bdt_r = 0.80, bdt_g = 0.84, bdt_b = 0.96, bdt_a = 1.0;
 
   if (cfg) {
     color_to_rgba(cfg->card_bg, &bg_r, &bg_g, &bg_b, &bg_a);
@@ -375,9 +418,9 @@ static void draw_card(cairo_t *cr, WindowInfo *win, double x, double y,
       color_to_rgba(cfg->badge_text_color_selected, &bdt_r, &bdt_g, &bdt_b, &bdt_a);
   }
 
-  int w = cfg ? cfg->card_width : 200;
-  int h = cfg ? cfg->card_height : 160;
-  int r = cfg ? cfg->card_radius : 12;
+  int w = (cfg && cfg->card_width > 0) ? cfg->card_width : 200;
+  int h = (cfg && cfg->card_height > 0) ? cfg->card_height : 160;
+  int r = (cfg && cfg->card_radius >= 0) ? cfg->card_radius : 12;
 
   /* Stack effect (Context Mode) */
   if (win->group_count > 1) {
@@ -401,18 +444,21 @@ static void draw_card(cairo_t *cr, WindowInfo *win, double x, double y,
 
   /* Border */
   if (selected) {
+    int card_bw = (cfg && cfg->card_border_width >= 0) ? cfg->card_border_width : 2;
     cairo_set_source_rgba(cr, brd_r, brd_g, brd_b, brd_a);
-    cairo_set_line_width(cr, cfg ? cfg->card_border_width : 2);
+    cairo_set_line_width(cr, card_bw);
     draw_rounded_rect(cr, x, y, w, h, r);
     cairo_stroke(cr);
   }
 
   /* Title */
-  PangoLayout *title = create_layout(cr, cfg ? cfg->title_size : 12);
-  pango_layout_set_width(title, (w - 20) * PANGO_SCALE);
+  int title_sz = (cfg && cfg->title_size > 0) ? cfg->title_size : 12;
+  PangoLayout *title = create_layout(cr, title_sz);
+  int title_w = (w > 20) ? (w - 20) : w;
+  pango_layout_set_width(title, title_w * PANGO_SCALE);
   pango_layout_set_ellipsize(title, PANGO_ELLIPSIZE_END);
   pango_layout_set_alignment(title, PANGO_ALIGN_CENTER);
-  pango_layout_set_text(title, win->title, -1);
+  pango_layout_set_text(title, win->title ? win->title : "", -1);
 
   cairo_set_source_rgba(cr, txt_r, txt_g, txt_b, txt_a);
   cairo_move_to(cr, (int)(x + 10), (int)(y + 10));
@@ -420,8 +466,8 @@ static void draw_card(cairo_t *cr, WindowInfo *win, double x, double y,
   g_object_unref(title);
 
   /* Icon */
-  draw_icon(cr, win->class_name, x + w / 2.0,
-            y + 10 + 20 + 10 + (cfg ? cfg->icon_size / 2.0 : 32));
+  double icon_half = (cfg && cfg->icon_size > 0) ? (cfg->icon_size / 2.0) : 32.0;
+  draw_icon(cr, win->class_name, x + w / 2.0, y + 10 + 20 + 10 + icon_half);
 
   /* Badge (Count) — dynamically sized rounded square */
   if (win->group_count > 1) {
@@ -459,33 +505,34 @@ static void draw_card(cairo_t *cr, WindowInfo *win, double x, double y,
   /* Workspace Badge (bottom-left) — dynamically sized rounded square */
   if (cfg && cfg->show_workspace_badge) {
     char *ws_text = format_workspace_tag(win, &g_letter_tracker);
+    if (ws_text) {
+      PangoLayout *wl = create_layout(cr, 8);
+      pango_layout_set_text(wl, ws_text, -1);
 
-    PangoLayout *wl = create_layout(cr, 8);
-    pango_layout_set_text(wl, ws_text, -1);
+      int ww, wh;
+      pango_layout_get_pixel_size(wl, &ww, &wh);
 
-    int ww, wh;
-    pango_layout_get_pixel_size(wl, &ww, &wh);
+      int ws_pad_x = 8;
+      int ws_pad_y = 4;
+      int badge_w = ww + ws_pad_x * 2;
+      int badge_h = wh + ws_pad_y * 2;
+      double wx = x + 10;
+      double wy = y + h - badge_h - 10;
 
-    int ws_pad_x = 8;
-    int ws_pad_y = 4;
-    int badge_w = ww + ws_pad_x * 2;
-    int badge_h = wh + ws_pad_y * 2;
-    double wx = x + 10;
-    double wy = y + h - badge_h - 10;
+      /* Badge background — sharp rounded square */
+      cairo_set_source_rgba(cr, bdg_r, bdg_g, bdg_b, bdg_a);
+      draw_rounded_rect(cr, wx, wy, badge_w, badge_h, 4.0);
+      cairo_fill(cr);
 
-    /* Badge background — sharp rounded square */
-    cairo_set_source_rgba(cr, bdg_r, bdg_g, bdg_b, bdg_a);
-    draw_rounded_rect(cr, wx, wy, badge_w, badge_h, 4.0);
-    cairo_fill(cr);
+      /* Badge text — pixel-snapped center */
+      cairo_set_source_rgba(cr, bdt_r, bdt_g, bdt_b, bdt_a);
+      cairo_move_to(cr, (int)(wx + (badge_w - ww) / 2.0),
+                        (int)(wy + (badge_h - wh) / 2.0));
+      pango_cairo_show_layout(cr, wl);
+      g_object_unref(wl);
 
-    /* Badge text — pixel-snapped center */
-    cairo_set_source_rgba(cr, bdt_r, bdt_g, bdt_b, bdt_a);
-    cairo_move_to(cr, (int)(wx + (badge_w - ww) / 2.0),
-                      (int)(wy + (badge_h - wh) / 2.0));
-    pango_cairo_show_layout(cr, wl);
-    g_object_unref(wl);
-
-    free(ws_text);
+      free(ws_text);
+    }
   }
 
   cairo_restore(cr);
@@ -497,15 +544,30 @@ void calculate_dimensions(AppState *state, uint32_t *width, uint32_t *height) {
    * then derive the exact surface size from the measured pixel bounds. */
   if (state && state->error_message) {
     int pad = 32;  /* consistent padding on all sides */
-    int err_font = cfg ? cfg->error_font_size : 13;
+    int err_font = (cfg && cfg->error_font_size > 0) ? cfg->error_font_size : 13;
     int hint_font = (err_font * 7 + 5) / 10;  /* ~70% of error font */
+    if (hint_font < 1) hint_font = 1;
     int wm_font = (hint_font * 8 + 5) / 10;   /* ~80% of hint font */
+    if (wm_font < 1) wm_font = 1;
     int text_gap = 8;  /* vertical gap between text lines */
 
     /* Temporary surface for measurement only */
     cairo_surface_t *tmp_surf =
         cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    if (cairo_surface_status(tmp_surf) != CAIRO_STATUS_SUCCESS) {
+      cairo_surface_destroy(tmp_surf);
+      *width = 480;
+      *height = 160;
+      return;
+    }
     cairo_t *tmp_cr = cairo_create(tmp_surf);
+    if (cairo_status(tmp_cr) != CAIRO_STATUS_SUCCESS) {
+      cairo_destroy(tmp_cr);
+      cairo_surface_destroy(tmp_surf);
+      *width = 480;
+      *height = 160;
+      return;
+    }
 
     /* Measure the main error text ("⚠  <message>") */
     char full_msg[512];
@@ -551,28 +613,31 @@ void calculate_dimensions(AppState *state, uint32_t *width, uint32_t *height) {
   }
 
   int count = (state && state->count > 0) ? state->count : 1;
-  int w = cfg ? cfg->card_width : 200;
-  int h = cfg ? cfg->card_height : 160;
-  int gap = cfg ? cfg->card_gap : 12;
-  int pad = cfg ? cfg->padding : 32;
-  int cols = cfg ? cfg->max_cols : 5;
+  int w = (cfg && cfg->card_width > 0) ? cfg->card_width : 200;
+  int h = (cfg && cfg->card_height > 0) ? cfg->card_height : 160;
+  int gap = (cfg && cfg->card_gap >= 0) ? cfg->card_gap : 12;
+  int pad = (cfg && cfg->padding >= 0) ? cfg->padding : 32;
+  int cols = (cfg && cfg->max_cols > 0) ? cfg->max_cols : 5;
 
   if (count < cols)
     cols = count;
   int rows = (count + cols - 1) / cols;
 
-  *width = (cols * w) + ((cols - 1) * gap) + (pad * 2);
-  *height = (rows * h) + ((rows - 1) * gap) + (pad * 2);
+  int64_t calc_w = (int64_t)cols * w + (int64_t)(cols - 1) * gap + (int64_t)pad * 2;
+  int64_t calc_h = (int64_t)rows * h + (int64_t)(rows - 1) * gap + (int64_t)pad * 2;
 
-  /* Prevent Wayland 0x0 buffer crashes */
-  if (*width == 0) *width = 10;
-  if (*height == 0) *height = 10;
+  /* Prevent Wayland 0x0 buffer crashes and overflow */
+  *width = (calc_w < 10) ? 10 : (calc_w > INT32_MAX ? (uint32_t)INT32_MAX : (uint32_t)calc_w);
+  *height = (calc_h < 10) ? 10 : (calc_h > INT32_MAX ? (uint32_t)INT32_MAX : (uint32_t)calc_h);
 }
 
 /* --- Buffer Lifecycle Management --- */
 
 #define RENDER_BUFFER_COUNT 2
-static RenderBuffer render_buffers[RENDER_BUFFER_COUNT] = {0};
+static RenderBuffer render_buffers[RENDER_BUFFER_COUNT] = {
+    [0] = {.fd = -1},
+    [1] = {.fd = -1},
+};
 
 /* Called by the compositor when it is done reading a buffer.
  * We destroy the Wayland protocol objects (they're per-commit) but KEEP the
@@ -600,6 +665,11 @@ static const struct wl_buffer_listener buffer_listener = {
 /* Find a free buffer slot, or NULL if all are in-flight */
 static RenderBuffer *acquire_buffer(uint32_t phys_w, uint32_t phys_h,
                                      int stride) {
+  if (phys_w == 0 || phys_h == 0 || stride <= 0 ||
+      phys_h > (uint32_t)(INT_MAX / stride)) {
+    return NULL;
+  }
+
   int needed_size = stride * (int)phys_h;
 
   for (int i = 0; i < RENDER_BUFFER_COUNT; i++) {
@@ -608,7 +678,7 @@ static RenderBuffer *acquire_buffer(uint32_t phys_w, uint32_t phys_h,
       continue;
 
     /* Check if existing allocation matches the requested dimensions */
-    if (buf->data && buf->alloc_width == phys_w &&
+    if (buf->data && buf->fd >= 0 && buf->alloc_width == phys_w &&
         buf->alloc_height == phys_h) {
       /* Hot path: reuse existing mmap'd region — zero syscalls */
       return buf;
@@ -623,6 +693,9 @@ static RenderBuffer *acquire_buffer(uint32_t phys_w, uint32_t phys_h,
       close(buf->fd);
       buf->fd = -1;
     }
+    buf->size = 0;
+    buf->alloc_width = 0;
+    buf->alloc_height = 0;
 
     /* Allocate fresh backing memory */
     int fd = create_shm_file(needed_size);
@@ -666,6 +739,7 @@ void render_cleanup_buffers(void) {
       close(buf->fd);
       buf->fd = -1;
     }
+    buf->size = 0;
     buf->in_use = false;
     buf->alloc_width = 0;
     buf->alloc_height = 0;
@@ -677,7 +751,7 @@ void render_cleanup_buffers(void) {
  * The surface has already been sized dynamically by calculate_dimensions(). */
 static void draw_error_overlay(cairo_t *cr, int width, int height,
                                const char *msg) {
-  int radius = cfg ? cfg->card_radius : 12;
+  int radius = (cfg && cfg->card_radius >= 0) ? cfg->card_radius : 12;
   double stroke_w = 2.5;
   /* Inset the stroke by half its width so it doesn't get clipped at edges */
   double inset = stroke_w / 2.0;
@@ -712,9 +786,9 @@ static void draw_error_overlay(cairo_t *cr, int width, int height,
   }
 
   char full_msg[512];
-  snprintf(full_msg, sizeof(full_msg), "\xe2\x9a\xa0  %s", msg);
+  snprintf(full_msg, sizeof(full_msg), "\xe2\x9a\xa0  %s", msg ? msg : "");
 
-  int err_font = cfg ? cfg->error_font_size : 13;
+  int err_font = (cfg && cfg->error_font_size > 0) ? cfg->error_font_size : 13;
   PangoLayout *layout = create_layout(cr, err_font);
   pango_layout_set_text(layout, full_msg, -1);
 
@@ -723,6 +797,7 @@ static void draw_error_overlay(cairo_t *cr, int width, int height,
 
   /* Subtitle: "Press Escape to close." */
   int hint_font = (err_font * 7 + 5) / 10;  /* ~70% of error font */
+  if (hint_font < 1) hint_font = 1;
   PangoLayout *hint = create_layout(cr, hint_font);
   pango_layout_set_text(hint, "Press Escape to close.", -1);
 
@@ -731,6 +806,7 @@ static void draw_error_overlay(cairo_t *cr, int width, int height,
 
   /* Watermark: "Snappy-Switcher" */
   int wm_font = (hint_font * 8 + 5) / 10;  /* ~80% of hint font */
+  if (wm_font < 1) wm_font = 1;
   PangoLayout *watermark = create_layout(cr, wm_font);
   pango_layout_set_text(watermark, "Snappy-Switcher", -1);
 
@@ -768,18 +844,37 @@ static void draw_error_overlay(cairo_t *cr, int width, int height,
   g_object_unref(watermark);
 }
 
-void render_ui(AppState *state, uint32_t logical_width, uint32_t logical_height,
+bool render_ui(AppState *state, uint32_t logical_width, uint32_t logical_height,
                int scale) {
-  uint32_t phys_width = logical_width * scale;
-  uint32_t phys_height = logical_height * scale;
+  if (!shm || !surface || logical_width == 0 || logical_height == 0)
+    return false;
 
-  int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, phys_width);
+  scale = (scale < 1) ? 1 : scale;
+
+  if (logical_width > UINT32_MAX / (uint32_t)scale ||
+      logical_height > UINT32_MAX / (uint32_t)scale) {
+    LOG("Requested render dimensions overflow uint32_t");
+    return false;
+  }
+
+  uint32_t phys_width = logical_width * (uint32_t)scale;
+  uint32_t phys_height = logical_height * (uint32_t)scale;
+  if (phys_width > (uint32_t)INT_MAX || phys_height > (uint32_t)INT_MAX) {
+    LOG("Requested render dimensions exceed INT_MAX");
+    return false;
+  }
+
+  int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, (int)phys_width);
+  if (stride <= 0) {
+    LOG("Invalid Cairo stride for width %u", phys_width);
+    return false;
+  }
 
   /* Acquire a free buffer slot (reuses persistent mmap when possible) */
   RenderBuffer *rbuf = acquire_buffer(phys_width, phys_height, stride);
   if (!rbuf) {
-    LOG("All render buffers in use or allocation failed, skipping frame");
-    return;
+    VLOG("All render buffers in use or allocation failed, skipping frame");
+    return false;
   }
 
   void *data = rbuf->data;
@@ -790,8 +885,23 @@ void render_ui(AppState *state, uint32_t logical_width, uint32_t logical_height,
   memset(data, 0, size);
 
   cairo_surface_t *surf = cairo_image_surface_create_for_data(
-      data, CAIRO_FORMAT_ARGB32, phys_width, phys_height, stride);
+      data, CAIRO_FORMAT_ARGB32, (int)phys_width, (int)phys_height, stride);
+  if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+    LOG("Failed to create Cairo surface: %s",
+        cairo_status_to_string(cairo_surface_status(surf)));
+    cairo_surface_destroy(surf);
+    return false;
+  }
+
   cairo_t *cr = cairo_create(surf);
+  if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+    LOG("Failed to create Cairo context: %s",
+        cairo_status_to_string(cairo_status(cr)));
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    return false;
+  }
+
   cairo_scale(cr, scale, scale);
   cairo_set_antialias(cr, CAIRO_ANTIALIAS_BEST);
 
@@ -802,30 +912,25 @@ void render_ui(AppState *state, uint32_t logical_width, uint32_t logical_height,
   cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
   /* Background */
-  double r, g, b, a;
+  double r = 0.1, g = 0.1, b = 0.2, a = 0.95;
   if (cfg)
     color_to_rgba(cfg->background, &r, &g, &b, &a);
-  else {
-    r = 0.1;
-    g = 0.1;
-    b = 0.2;
-    a = 0.95;
-  }
 
   cairo_set_source_rgba(cr, r, g, b, a);
-  int rad = cfg ? cfg->card_radius : 12;
+  int rad = (cfg && cfg->card_radius >= 0) ? cfg->card_radius : 12;
   draw_rounded_rect(cr, 0, 0, logical_width, logical_height, rad + 4);
   cairo_fill(cr);
 
   /* Border */
+  double brd_r = 0.54, brd_g = 0.71, brd_b = 0.98, brd_a = 1.0;
   if (cfg)
-    color_to_rgba(cfg->border_color, &r, &g, &b, &a);
-  cairo_set_source_rgba(cr, r, g, b, 0.3);
+    color_to_rgba(cfg->border_color, &brd_r, &brd_g, &brd_b, &brd_a);
+  cairo_set_source_rgba(cr, brd_r, brd_g, brd_b, 0.3);
 
   /* old line was `cairo_set_line_width(cr, 1)`
    * the `1` magic number was taken from that
    * -Zach */
-  int ui_border_width = cfg ? cfg->border_width : 1;
+  int ui_border_width = (cfg && cfg->border_width >= 0) ? cfg->border_width : 1;
   cairo_set_line_width(cr, ui_border_width);
   draw_rounded_rect(cr, 0.5, 0.5, logical_width - 1, logical_height - 1,
                     rad + 4);
@@ -833,7 +938,7 @@ void render_ui(AppState *state, uint32_t logical_width, uint32_t logical_height,
 
   /* --- Error overlay short-circuit --- */
   if (state && state->error_message) {
-    draw_error_overlay(cr, logical_width, logical_height, state->error_message);
+    draw_error_overlay(cr, (int)logical_width, (int)logical_height, state->error_message);
     goto commit;
   }
 
@@ -844,18 +949,20 @@ void render_ui(AppState *state, uint32_t logical_width, uint32_t logical_height,
     int mw, mh;
     pango_layout_get_pixel_size(msg, &mw, &mh);
 
+    double txt_r = 0.80, txt_g = 0.84, txt_b = 0.96, txt_a = 1.0;
     if (cfg)
-      color_to_rgba(cfg->text_color, &r, &g, &b, &a);
-    cairo_set_source_rgba(cr, r, g, b, 0.5);
-    cairo_move_to(cr, (int)((logical_width - mw) / 2.0), (int)((logical_height - mh) / 2.0));
+      color_to_rgba(cfg->text_color, &txt_r, &txt_g, &txt_b, &txt_a);
+    cairo_set_source_rgba(cr, txt_r, txt_g, txt_b, 0.5);
+    cairo_move_to(cr, (int)(((double)logical_width - mw) / 2.0),
+                      (int)(((double)logical_height - mh) / 2.0));
     pango_cairo_show_layout(cr, msg);
     g_object_unref(msg);
   } else {
-    int cw = cfg ? cfg->card_width : 200;
-    int ch = cfg ? cfg->card_height : 160;
-    int gap = cfg ? cfg->card_gap : 12;
-    int pad = cfg ? cfg->padding : 32;
-    int max_cols = cfg ? cfg->max_cols : 5;
+    int cw = (cfg && cfg->card_width > 0) ? cfg->card_width : 200;
+    int ch = (cfg && cfg->card_height > 0) ? cfg->card_height : 160;
+    int gap = (cfg && cfg->card_gap >= 0) ? cfg->card_gap : 12;
+    int pad = (cfg && cfg->padding >= 0) ? cfg->padding : 32;
+    int max_cols = (cfg && cfg->max_cols > 0) ? cfg->max_cols : 5;
 
     int cols = (state->count < max_cols) ? state->count : max_cols;
     int rows = (state->count + max_cols - 1) / max_cols;
@@ -863,8 +970,8 @@ void render_ui(AppState *state, uint32_t logical_width, uint32_t logical_height,
     int grid_w = (cols * cw) + ((cols - 1) * gap);
     int grid_h = (rows * ch) + ((rows - 1) * gap);
 
-    double start_x = (logical_width - grid_w) / 2.0;
-    double start_y = (logical_height - grid_h) / 2.0;
+    double start_x = ((double)logical_width - grid_w) / 2.0;
+    double start_y = ((double)logical_height - grid_h) / 2.0;
     if (start_x < pad)
       start_x = pad;
     if (start_y < pad)
@@ -885,28 +992,43 @@ void render_ui(AppState *state, uint32_t logical_width, uint32_t logical_height,
 commit:
   /* --- Wayland Commit with proper buffer lifecycle --- */
   struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+  if (!pool) {
+    LOG("Failed to create wl_shm_pool");
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    return false;
+  }
+
   struct wl_buffer *buffer = wl_shm_pool_create_buffer(
-      pool, 0, phys_width, phys_height, stride, WL_SHM_FORMAT_ARGB8888);
+      pool, 0, (int32_t)phys_width, (int32_t)phys_height, stride,
+      WL_SHM_FORMAT_ARGB8888);
+  wl_shm_pool_destroy(pool);
+  rbuf->pool = NULL;
+
+  if (!buffer) {
+    LOG("Failed to create wl_buffer");
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    return false;
+  }
 
   /* Populate the RenderBuffer slot BEFORE committing */
   rbuf->buffer = buffer;
-  rbuf->pool = pool;
-  rbuf->data = data;
-  rbuf->size = size;
-  rbuf->fd = fd;
+  rbuf->pool = NULL;
   rbuf->in_use = true;
 
   /* Listen for the compositor's release event */
   wl_buffer_add_listener(buffer, &buffer_listener, rbuf);
 
   wl_surface_attach(surface, buffer, 0, 0);
-  wl_surface_damage_buffer(surface, 0, 0, phys_width, phys_height);
+  wl_surface_damage_buffer(surface, 0, 0, (int32_t)phys_width, (int32_t)phys_height);
   wl_surface_commit(surface);
 
   /* Clean up Cairo objects (these are CPU-side only, safe to free now) */
   cairo_destroy(cr);
   cairo_surface_destroy(surf);
 
-  /* NOTE: buffer, pool, fd, and data are NOT freed here.
-   * They will be freed in buffer_release() when the compositor is done. */
+  /* NOTE: buffer, fd, and data are NOT freed here.
+   * They will be freed/reused in buffer_release() when the compositor is done. */
+  return true;
 }
